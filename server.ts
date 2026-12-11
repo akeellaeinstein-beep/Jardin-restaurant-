@@ -1,0 +1,1401 @@
+import 'dotenv/config';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import express from 'express';
+import type { NextFunction, Request, Response } from 'express';
+import {
+  getAdminAuthStatus,
+  issueAdminToken,
+  requireAdmin,
+  setupInitialAdminPassword,
+  verifyAdminCredentials,
+} from './src/server/auth.ts';
+import {
+  OpenPayError,
+  createOpenPayPaymentLink,
+  fetchOpenPayTransactionStatus,
+  getOpenPayConfig,
+  initiateOpenPayDirectPayment,
+  mapOpenPayStatus,
+  normalizeCongoPhone,
+  verifyOpenPayWebhookSignature,
+} from './src/server/openpay.ts';
+import { mutateStore, readStore } from './src/server/store.ts';
+import type {
+  Dish,
+  FulfillmentStatus,
+  FulfillmentType,
+  OpenPayProvider,
+  Order,
+  OrderItemSnapshot,
+  PaymentStatus,
+  PublicOrderView,
+  PublicReservationView,
+  Reservation,
+  ReservationStatus,
+} from './src/shared/types.ts';
+
+const PORT = Number(process.env.PORT || 3000);
+const isProduction = process.env.NODE_ENV === 'production';
+
+function maskPhone(phone: string): string {
+  const digits = phone.replace(/\D/g, '');
+  if (digits.length <= 4) return '****';
+  return `${digits.slice(0, 3)} •••• ${digits.slice(-4)}`;
+}
+
+function toPublicOrderView(order: Order): PublicOrderView {
+  const { idempotencyKey: _omit, ...paymentPublic } = order.payment;
+  return {
+    orderNumber: order.orderNumber,
+    customerName: order.customerName,
+    customerPhoneMasked: maskPhone(order.customerPhone),
+    fulfillmentType: order.fulfillmentType,
+    deliveryAddress: order.deliveryAddress,
+    notes: order.notes,
+    items: order.items,
+    subtotalXaf: order.subtotalXaf,
+    deliveryFeeXaf: order.deliveryFeeXaf,
+    totalXaf: order.totalXaf,
+    currency: order.currency,
+    paymentStatus: order.paymentStatus,
+    fulfillmentStatus: order.fulfillmentStatus,
+    payment: paymentPublic,
+    createdAt: order.createdAt,
+    updatedAt: order.updatedAt,
+  };
+}
+
+function toPublicReservationView(resItem: Reservation): PublicReservationView {
+  return {
+    reservationNumber: resItem.reservationNumber,
+    customerName: resItem.customerName,
+    customerPhoneMasked: maskPhone(resItem.customerPhone),
+    date: resItem.date,
+    time: resItem.time,
+    partySize: resItem.partySize,
+    notes: resItem.notes,
+    status: resItem.status,
+    adminNote: resItem.adminNote,
+    isDemo: resItem.isDemo,
+    createdAt: resItem.createdAt,
+    updatedAt: resItem.updatedAt,
+  };
+}
+
+function verifySecretAccess(
+  accessCode: string,
+  phone: string,
+  providedCode?: string,
+  providedLast4?: string
+): boolean {
+  if (providedCode && providedCode.trim().toUpperCase() === accessCode.toUpperCase()) {
+    return true;
+  }
+  const phoneDigits = phone.replace(/\D/g, '');
+  const cleanLast4 = (providedLast4 || '').replace(/\D/g, '');
+  if (cleanLast4.length === 4 && phoneDigits.endsWith(cleanLast4)) {
+    return true;
+  }
+  return false;
+}
+
+function generateReference(prefix: 'JDB' | 'RES'): string {
+  const now = new Date();
+  const y = now.getUTCFullYear();
+  const m = String(now.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(now.getUTCDate()).padStart(2, '0');
+  const suffix = crypto.randomBytes(2).toString('hex').toUpperCase();
+  return `${prefix}-${y}${m}${d}-${suffix}`;
+}
+
+function sanitizeHttpsUrl(raw: string): string | null {
+  try {
+    const parsed = new URL(raw.trim());
+    if (parsed.protocol !== 'https:') return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+async function createApp() {
+  const app = express();
+  app.set('trust proxy', 1);
+
+  // Explicit single-origin CORS only when APP_URL is configured for split frontend/backend hosting
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    const allowedOrigin = process.env.CORS_ALLOWED_ORIGIN?.trim();
+    const requestOrigin = req.get('Origin');
+    if (allowedOrigin && requestOrigin === allowedOrigin) {
+      res.setHeader('Access-Control-Allow-Origin', allowedOrigin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PATCH,DELETE,OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+      if (req.method === 'OPTIONS') {
+        res.status(204).end();
+        return;
+      }
+    }
+    next();
+  });
+
+  // 1. OpenPay Webhook endpoint MUST receive raw bytes for HMAC-SHA256 verification
+  app.post(
+    '/api/webhooks/openpay',
+    express.raw({ type: 'application/json', limit: '256kb' }),
+    async (req: Request, res: Response) => {
+      try {
+        const rawBody = Buffer.isBuffer(req.body)
+          ? req.body.toString('utf8')
+          : typeof req.body === 'string'
+            ? req.body
+            : '';
+
+        const timestamp = req.get('X-OpenPay-Timestamp');
+        const signature = req.get('X-OpenPay-Signature');
+        const sigCheck = verifyOpenPayWebhookSignature(rawBody, timestamp, signature);
+
+        if (!sigCheck.valid) {
+          res.status(401).json({ error: sigCheck.reason || 'Signature invalide' });
+          return;
+        }
+
+        let payload: Record<string, unknown>;
+        try {
+          payload = JSON.parse(rawBody) as Record<string, unknown>;
+        } catch {
+          res.status(400).json({ error: 'Payload JSON invalide' });
+          return;
+        }
+
+        const eventType = String(payload.type || '');
+        const reference = typeof payload.reference === 'string' ? payload.reference : '';
+        const reportedStatus = typeof payload.status === 'string' ? payload.status : '';
+        const metadata =
+          payload.metadata && typeof payload.metadata === 'object'
+            ? (payload.metadata as Record<string, unknown>)
+            : null;
+        const orderIdFromMeta =
+          metadata && typeof metadata.order_id === 'string' ? metadata.order_id : null;
+
+        if (eventType !== 'payment' || !reference) {
+          res.status(200).json({ success: true });
+          return;
+        }
+
+        let authoritativeStatus = reportedStatus;
+        let authoritativeAmount = Number(payload.amount);
+        let authoritativeCurrency = String(payload.currency || 'XAF');
+        let authoritativeMessage =
+          typeof payload.message === 'string' ? payload.message : 'Notification OpenPay reçue';
+        let verifiedByGateway = sigCheck.signatureChecked;
+
+        const config = getOpenPayConfig();
+        if (config.configured) {
+          try {
+            const verified = await fetchOpenPayTransactionStatus(reference);
+            authoritativeStatus = verified.status;
+            authoritativeAmount = Number(verified.amount);
+            authoritativeCurrency = verified.currency || 'XAF';
+            authoritativeMessage = verified.message || authoritativeMessage;
+            verifiedByGateway = true;
+          } catch {
+            if (!sigCheck.signatureChecked) {
+              verifiedByGateway = false;
+            }
+          }
+        }
+
+        const dedupeKey = `${reference}:${authoritativeStatus}`;
+
+        await mutateStore((draft) => {
+          if (draft.processedWebhooks.includes(dedupeKey)) {
+            return;
+          }
+
+          const order = draft.orders.find(
+            (o) =>
+              o.payment.openpayReference === reference ||
+              (orderIdFromMeta && o.orderNumber === orderIdFromMeta)
+          );
+          if (!order || order.payment.isSimulation) {
+            return;
+          }
+
+          const mapped = mapOpenPayStatus(authoritativeStatus);
+          const amountMatches = Number(authoritativeAmount) === order.totalXaf;
+          const currencyMatches = authoritativeCurrency.toUpperCase() === 'XAF';
+
+          if (mapped === 'payment_confirmed') {
+            if (verifiedByGateway && amountMatches && currencyMatches) {
+              order.paymentStatus = 'payment_confirmed';
+              order.payment.verifiedByOpenPay = true;
+            } else {
+              order.paymentStatus = 'pending_verification';
+              order.payment.verifiedByOpenPay = false;
+            }
+          } else {
+            order.paymentStatus = mapped;
+          }
+
+          order.payment.openpayReference = reference;
+          order.payment.lastGatewayMessage = authoritativeMessage;
+          order.payment.lastCheckedAt = new Date().toISOString();
+          order.updatedAt = new Date().toISOString();
+          draft.processedWebhooks.push(dedupeKey);
+          if (draft.processedWebhooks.length > 500) {
+            draft.processedWebhooks = draft.processedWebhooks.slice(-500);
+          }
+        });
+
+        res.status(200).json({ success: true });
+      } catch (err) {
+        console.error('Webhook OpenPay error:', err);
+        res.status(500).json({ error: 'Erreur interne lors du traitement du callback' });
+      }
+    }
+  );
+
+  app.use(express.json({ limit: '512kb' }));
+
+  // 2. Public Health & Restaurant Endpoints
+  app.get('/api/health', (_req: Request, res: Response) => {
+    const openpay = getOpenPayConfig();
+    res.json({
+      ok: true,
+      mode: 'production',
+      timezone: 'Africa/Brazzaville',
+      currency: 'XAF',
+      openpay: {
+        configured: openpay.configured,
+        callbackSignatureConfigured: openpay.callbackSignatureConfigured,
+      },
+    });
+  });
+
+  app.get('/api/restaurant', async (_req: Request, res: Response) => {
+    try {
+      const store = await readStore();
+      const openpay = getOpenPayConfig();
+      res.json({
+        settings: store.settings,
+        dishes: store.dishes,
+        openpayConfigured: openpay.configured,
+      });
+    } catch {
+      res.status(500).json({ error: 'Impossible de charger les données du restaurant.' });
+    }
+  });
+
+  // 3. Independent Table Reservations
+  app.post('/api/reservations', async (req: Request, res: Response) => {
+    try {
+      const body = req.body as Record<string, unknown>;
+      const customerName = typeof body.customerName === 'string' ? body.customerName.trim() : '';
+      const customerPhone = typeof body.customerPhone === 'string' ? body.customerPhone.trim() : '';
+      const customerEmail =
+        typeof body.customerEmail === 'string' && body.customerEmail.trim()
+          ? body.customerEmail.trim()
+          : null;
+      const date = typeof body.date === 'string' ? body.date.trim() : '';
+      const time = typeof body.time === 'string' ? body.time.trim() : '';
+      const partySize = Number(body.partySize);
+      const notes = typeof body.notes === 'string' ? body.notes.trim().slice(0, 300) : null;
+
+      if (customerName.length < 2 || customerName.length > 80) {
+        res.status(400).json({ error: 'Veuillez saisir un nom complet valide.' });
+        return;
+      }
+
+      const phoneDigits = customerPhone.replace(/\D/g, '');
+      if (phoneDigits.length < 9 || phoneDigits.length > 15) {
+        res.status(400).json({ error: 'Veuillez saisir un numéro de téléphone congolais valide.' });
+        return;
+      }
+
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+        res.status(400).json({ error: 'Veuillez sélectionner une date de réservation valide.' });
+        return;
+      }
+
+      if (!/^\d{2}:\d{2}$/.test(time)) {
+        res.status(400).json({ error: 'Veuillez sélectionner une heure d’arrivée valide.' });
+        return;
+      }
+
+      if (!Number.isInteger(partySize) || partySize < 1 || partySize > 20) {
+        res.status(400).json({ error: 'Le nombre de personnes doit être compris entre 1 et 20.' });
+        return;
+      }
+
+      const now = new Date().toISOString();
+      const created = await mutateStore((draft) => {
+        let reservationNumber = generateReference('RES');
+        while (draft.reservations.some((r) => r.reservationNumber === reservationNumber)) {
+          reservationNumber = generateReference('RES');
+        }
+        const reservation: Reservation = {
+          id: crypto.randomUUID(),
+          reservationNumber,
+          accessCode: crypto.randomBytes(3).toString('hex').toUpperCase(),
+          customerName,
+          customerPhone,
+          customerEmail,
+          date,
+          time,
+          partySize,
+          notes,
+          status: 'pending',
+          adminNote: null,
+          isDemo: false,
+          createdAt: now,
+          updatedAt: now,
+        };
+        draft.reservations.unshift(reservation);
+        return reservation;
+      });
+
+      res.status(201).json({
+        reservation: toPublicReservationView(created),
+        accessCode: created.accessCode,
+      });
+    } catch {
+      res.status(500).json({ error: 'Impossible d’enregistrer la demande de réservation.' });
+    }
+  });
+
+  app.get('/api/reservations/:reservationNumber', async (req: Request, res: Response) => {
+    const reservationNumber = String(req.params.reservationNumber || '').trim().toUpperCase();
+    const code = typeof req.query.code === 'string' ? req.query.code : undefined;
+    const phoneLast4 = typeof req.query.phoneLast4 === 'string' ? req.query.phoneLast4 : undefined;
+
+    const store = await readStore();
+    const reservation = store.reservations.find((r) => r.reservationNumber === reservationNumber);
+    if (!reservation) {
+      res.status(404).json({ error: 'Réservation introuvable.' });
+      return;
+    }
+
+    if (!verifySecretAccess(reservation.accessCode, reservation.customerPhone, code, phoneLast4)) {
+      res.status(403).json({
+        error: 'Code de suivi ou 4 derniers chiffres du téléphone requis pour consulter cette réservation.',
+      });
+      return;
+    }
+
+    res.json({ reservation: toPublicReservationView(reservation) });
+  });
+
+  // 4. Order Creation (Server-authoritative pricing, stock & idempotency)
+  app.post('/api/orders', async (req: Request, res: Response) => {
+    try {
+      const body = req.body as Record<string, unknown>;
+      const customerName = typeof body.customerName === 'string' ? body.customerName.trim() : '';
+      const customerPhoneRaw =
+        typeof body.customerPhone === 'string' ? body.customerPhone.trim() : '';
+      const fulfillmentType = body.fulfillmentType as FulfillmentType;
+      const deliveryAddress =
+        typeof body.deliveryAddress === 'string' ? body.deliveryAddress.trim() : '';
+      const notes = typeof body.notes === 'string' ? body.notes.trim().slice(0, 300) : '';
+      const clientSubmissionToken =
+        typeof body.clientSubmissionToken === 'string' ? body.clientSubmissionToken.trim() : '';
+      const rawItems = Array.isArray(body.items) ? body.items : [];
+
+      if (customerName.length < 2 || customerName.length > 80) {
+        res.status(400).json({ error: 'Veuillez saisir un nom complet valide (2 à 80 caractères).' });
+        return;
+      }
+
+      const phoneDigits = customerPhoneRaw.replace(/\D/g, '');
+      if (phoneDigits.length < 9 || phoneDigits.length > 15) {
+        res.status(400).json({
+          error: 'Veuillez saisir un numéro de téléphone congolais valide (ex: 06 123 45 67 ou 242061234567).',
+        });
+        return;
+      }
+
+      if (fulfillmentType !== 'pickup' && fulfillmentType !== 'delivery') {
+        res.status(400).json({ error: 'Mode de retrait ou de livraison invalide.' });
+        return;
+      }
+
+      if (fulfillmentType === 'delivery' && deliveryAddress.length < 5) {
+        res.status(400).json({
+          error: 'Veuillez préciser votre adresse de livraison à Brazzaville (quartier, rue, repère).',
+        });
+        return;
+      }
+
+      if (rawItems.length === 0 || rawItems.length > 30) {
+        res.status(400).json({ error: 'Votre panier est vide ou contient trop de lignes.' });
+        return;
+      }
+
+      const requestedQuantities = new Map<string, number>();
+      for (const item of rawItems) {
+        if (!item || typeof item !== 'object') {
+          res.status(400).json({ error: 'Article de panier invalide.' });
+          return;
+        }
+        const dishId = String((item as Record<string, unknown>).dishId || '');
+        const qty = Number((item as Record<string, unknown>).quantity);
+        if (!dishId || !Number.isInteger(qty) || qty < 1 || qty > 20) {
+          res.status(400).json({
+            error: 'La quantité de chaque plat doit être un entier compris entre 1 et 20.',
+          });
+          return;
+        }
+        requestedQuantities.set(dishId, (requestedQuantities.get(dishId) || 0) + qty);
+      }
+
+      const result = await mutateStore((draft) => {
+        if (clientSubmissionToken) {
+          const existing = draft.orders.find(
+            (o) => o.clientSubmissionToken === clientSubmissionToken
+          );
+          if (existing) {
+            return { ok: true as const, order: existing, deduplicated: true };
+          }
+        }
+
+        const snapshots: OrderItemSnapshot[] = [];
+        let subtotalXaf = 0;
+
+        for (const [dishId, qty] of requestedQuantities.entries()) {
+          const dish = draft.dishes.find((d) => d.id === dishId);
+          if (!dish) {
+            return {
+              ok: false as const,
+              status: 400,
+              error: 'Un des plats sélectionnés n’existe plus au menu.',
+            };
+          }
+          if (!dish.available) {
+            return {
+              ok: false as const,
+              status: 409,
+              error: `Le plat « ${dish.name} » est actuellement indisponible.`,
+            };
+          }
+          if (dish.stockQuantity !== null && qty > dish.stockQuantity) {
+            return {
+              ok: false as const,
+              status: 409,
+              error: `Stock insuffisant pour « ${dish.name} » (${dish.stockQuantity} disponible(s)).`,
+            };
+          }
+
+          const lineTotal = dish.priceXaf * qty;
+          subtotalXaf += lineTotal;
+          snapshots.push({
+            dishId: dish.id,
+            name: dish.name,
+            unitPriceXaf: dish.priceXaf,
+            quantity: qty,
+            lineTotalXaf: lineTotal,
+          });
+        }
+
+        for (const snap of snapshots) {
+          const dish = draft.dishes.find((d) => d.id === snap.dishId);
+          if (dish && dish.stockQuantity !== null) {
+            dish.stockQuantity = Math.max(0, dish.stockQuantity - snap.quantity);
+            if (dish.stockQuantity === 0) {
+              dish.available = false;
+            }
+            dish.updatedAt = new Date().toISOString();
+          }
+        }
+
+        const deliveryFeeXaf =
+          fulfillmentType === 'delivery' ? draft.settings.deliveryFeeXaf : 0;
+        const totalXaf = subtotalXaf + deliveryFeeXaf;
+        const now = new Date().toISOString();
+
+        let orderNumber = generateReference('JDB');
+        while (draft.orders.some((o) => o.orderNumber === orderNumber)) {
+          orderNumber = generateReference('JDB');
+        }
+
+        const newOrder: Order = {
+          id: crypto.randomUUID(),
+          orderNumber,
+          accessCode: crypto.randomBytes(3).toString('hex').toUpperCase(),
+          clientSubmissionToken: clientSubmissionToken || crypto.randomUUID(),
+          customerName,
+          customerPhone: customerPhoneRaw,
+          fulfillmentType,
+          deliveryAddress: fulfillmentType === 'delivery' ? deliveryAddress : null,
+          notes: notes || null,
+          items: snapshots,
+          subtotalXaf,
+          deliveryFeeXaf,
+          totalXaf,
+          currency: 'XAF',
+          paymentStatus: 'awaiting_payment',
+          fulfillmentStatus: 'received',
+          payment: {
+            mode: null,
+            provider: null,
+            paymentPhoneNumber: null,
+            openpayReference: null,
+            paymentLinkToken: null,
+            paymentLinkUrl: null,
+            manualPaymentLinkUrl: null,
+            manualLinkNote: null,
+            manualLinkUpdatedAt: null,
+            idempotencyKey: null,
+            lastGatewayMessage: null,
+            lastCheckedAt: null,
+            verifiedByOpenPay: false,
+            isSimulation: false,
+          },
+          createdAt: now,
+          updatedAt: now,
+        };
+
+        draft.orders.unshift(newOrder);
+        return { ok: true as const, order: newOrder, deduplicated: false };
+      });
+
+      if (!result.ok) {
+        res.status(result.status).json({ error: result.error });
+        return;
+      }
+
+      res.status(result.deduplicated ? 200 : 201).json({
+        order: toPublicOrderView(result.order),
+        accessCode: result.order.accessCode,
+      });
+    } catch {
+      res.status(500).json({ error: 'Erreur lors de la création de la commande.' });
+    }
+  });
+
+  // 5. Lookup order status
+  app.get('/api/orders/:orderNumber', async (req: Request, res: Response) => {
+    const orderNumber = String(req.params.orderNumber || '').trim().toUpperCase();
+    const code = typeof req.query.code === 'string' ? req.query.code : undefined;
+    const phoneLast4 = typeof req.query.phoneLast4 === 'string' ? req.query.phoneLast4 : undefined;
+
+    const store = await readStore();
+    const order = store.orders.find((o) => o.orderNumber === orderNumber);
+    if (!order) {
+      res.status(404).json({ error: 'Commande introuvable.' });
+      return;
+    }
+
+    if (!verifySecretAccess(order.accessCode, order.customerPhone, code, phoneLast4)) {
+      res.status(403).json({
+        error: 'Code de suivi ou 4 derniers chiffres du téléphone requis pour consulter cette commande.',
+      });
+      return;
+    }
+
+    res.json({ order: toPublicOrderView(order) });
+  });
+
+  // 6. Initiate Payment
+  app.post('/api/orders/:orderNumber/pay', async (req: Request, res: Response) => {
+    try {
+      const orderNumber = String(req.params.orderNumber || '').trim().toUpperCase();
+      const body = req.body as Record<string, unknown>;
+      const accessCode = typeof body.accessCode === 'string' ? body.accessCode : undefined;
+      const phoneLast4 = typeof body.phoneLast4 === 'string' ? body.phoneLast4 : undefined;
+      const mode = body.mode as 'openpay_push' | 'openpay_link' | 'simulation';
+
+      const store = await readStore();
+      const order = store.orders.find((o) => o.orderNumber === orderNumber);
+      if (!order) {
+        res.status(404).json({ error: 'Commande introuvable.' });
+        return;
+      }
+
+      if (!verifySecretAccess(order.accessCode, order.customerPhone, accessCode, phoneLast4)) {
+        res.status(403).json({ error: 'Accès non autorisé pour cette commande.' });
+        return;
+      }
+
+      if (order.paymentStatus === 'payment_confirmed' && !order.payment.isSimulation) {
+        res.status(409).json({
+          error: 'Cette commande a déjà été confirmée comme payée.',
+          order: toPublicOrderView(order),
+        });
+        return;
+      }
+
+      if (mode === 'simulation') {
+        const simOutcome = String(body.simulationOutcome || 'awaiting_payment') as PaymentStatus;
+        const allowedSimOutcomes: PaymentStatus[] = [
+          'awaiting_payment',
+          'pending_verification',
+          'payment_confirmed',
+          'payment_failed',
+          'payment_cancelled',
+        ];
+        if (!allowedSimOutcomes.includes(simOutcome)) {
+          res.status(400).json({ error: 'État de simulation invalide.' });
+          return;
+        }
+
+        const updated = await mutateStore((draft) => {
+          const target = draft.orders.find((o) => o.orderNumber === orderNumber);
+          if (!target) return null;
+          target.paymentStatus = simOutcome;
+          target.payment = {
+            ...target.payment,
+            mode: 'simulation',
+            provider: (body.provider === 'AIRTEL' ? 'AIRTEL' : 'MTN') as OpenPayProvider,
+            paymentPhoneNumber: order.customerPhone,
+            openpayReference: `SIM-${order.orderNumber}`,
+            paymentLinkToken: null,
+            paymentLinkUrl: null,
+            idempotencyKey: null,
+            lastGatewayMessage:
+              'SIMULATION INTERFACE — AUCUN ARGENT TRANSFÉRÉ (OpenPay non sollicité)',
+            lastCheckedAt: new Date().toISOString(),
+            verifiedByOpenPay: false,
+            isSimulation: true,
+          };
+          target.updatedAt = new Date().toISOString();
+          return target;
+        });
+
+        res.json({ order: updated ? toPublicOrderView(updated) : null });
+        return;
+      }
+
+      if (mode === 'openpay_link') {
+        const baseAppUrl = (
+          process.env.APP_URL?.trim() || `${req.protocol}://${req.get('host') || 'localhost:3000'}`
+        ).replace(/\/+$/, '');
+        const normalizedPhone = normalizeCongoPhone(order.customerPhone) || '242060000000';
+        const successUrl = `${baseAppUrl}/#/suivi?commande=${encodeURIComponent(order.orderNumber)}&retour=openpay`;
+
+        const linkData = await createOpenPayPaymentLink({
+          amountXaf: order.totalXaf,
+          description: `Commande ${order.orderNumber} — Le Jardin de Brazzaville`,
+          orderNumber: order.orderNumber,
+          customerName: order.customerName,
+          customerPhone: normalizedPhone,
+          successUrl,
+        });
+
+        const updated = await mutateStore((draft) => {
+          const target = draft.orders.find((o) => o.orderNumber === orderNumber);
+          if (!target) return null;
+          target.paymentStatus = 'pending_verification';
+          target.payment = {
+            ...target.payment,
+            mode: 'openpay_link',
+            provider: null,
+            paymentPhoneNumber: normalizedPhone,
+            paymentLinkToken: linkData.payment_token,
+            paymentLinkUrl: linkData.payment_url,
+            lastGatewayMessage:
+              'Lien de paiement OpenPay créé. Un retour sur le site ne confirme pas le paiement : vérification serveur requise.',
+            lastCheckedAt: new Date().toISOString(),
+            verifiedByOpenPay: false,
+            isSimulation: false,
+          };
+          target.updatedAt = new Date().toISOString();
+          return target;
+        });
+
+        res.json({ order: updated ? toPublicOrderView(updated) : null });
+        return;
+      }
+
+      if (mode === 'openpay_push') {
+        const provider = body.provider === 'AIRTEL' ? 'AIRTEL' : body.provider === 'MTN' ? 'MTN' : null;
+        if (!provider) {
+          res.status(400).json({ error: 'Opérateur Mobile Money requis (MTN ou AIRTEL).' });
+          return;
+        }
+
+        const rawPhone =
+          typeof body.paymentPhoneNumber === 'string' && body.paymentPhoneNumber.trim()
+            ? body.paymentPhoneNumber.trim()
+            : order.customerPhone;
+        const normalizedPhone = normalizeCongoPhone(rawPhone);
+        if (!normalizedPhone) {
+          res.status(400).json({
+            error:
+              'Numéro Mobile Money invalide. Format attendu : 242XXXXXXXXX (ex: 242061234567 ou 061234567).',
+          });
+          return;
+        }
+
+        const canReuseIdempotency =
+          Boolean(order.payment.idempotencyKey) &&
+          order.paymentStatus !== 'payment_failed' &&
+          order.paymentStatus !== 'payment_cancelled' &&
+          order.payment.provider === provider &&
+          order.payment.paymentPhoneNumber === normalizedPhone;
+
+        const idempotencyKey =
+          canReuseIdempotency && order.payment.idempotencyKey
+            ? order.payment.idempotencyKey
+            : `${order.orderNumber}-${crypto.randomBytes(4).toString('hex')}`;
+
+        const gatewayResult = await initiateOpenPayDirectPayment({
+          amountXaf: order.totalXaf,
+          paymentPhoneNumber: normalizedPhone,
+          provider,
+          idempotencyKey,
+          orderNumber: order.orderNumber,
+          customerName: order.customerName,
+        });
+
+        const tx = gatewayResult.transaction;
+        const mappedStatus = mapOpenPayStatus(tx.status);
+        const amountMatches = Number(tx.amount) === order.totalXaf;
+        const currencyMatches = (tx.currency || 'XAF').toUpperCase() === 'XAF';
+
+        const finalPaymentStatus: PaymentStatus =
+          mappedStatus === 'payment_confirmed'
+            ? amountMatches && currencyMatches
+              ? 'payment_confirmed'
+              : 'pending_verification'
+            : mappedStatus;
+
+        const updated = await mutateStore((draft) => {
+          const target = draft.orders.find((o) => o.orderNumber === orderNumber);
+          if (!target) return null;
+          target.paymentStatus = finalPaymentStatus;
+          target.payment = {
+            ...target.payment,
+            mode: 'openpay_push',
+            provider,
+            paymentPhoneNumber: normalizedPhone,
+            openpayReference: tx.reference || null,
+            paymentLinkToken: null,
+            paymentLinkUrl: null,
+            idempotencyKey,
+            lastGatewayMessage:
+              tx.message ||
+              'Demande Mobile Money envoyée. Validez le prompt USSD sur votre téléphone puis vérifiez le statut.',
+            lastCheckedAt: new Date().toISOString(),
+            verifiedByOpenPay: finalPaymentStatus === 'payment_confirmed',
+            isSimulation: false,
+          };
+          target.updatedAt = new Date().toISOString();
+          return target;
+        });
+
+        res.json({
+          order: updated ? toPublicOrderView(updated) : null,
+          idempotentReplayed: gatewayResult.replayed,
+        });
+        return;
+      }
+
+      res.status(400).json({ error: 'Mode de paiement non supporté.' });
+    } catch (err) {
+      if (err instanceof OpenPayError) {
+        res.status(err.statusCode >= 400 && err.statusCode < 600 ? err.statusCode : 502).json({
+          error: err.message,
+          code: err.code,
+        });
+        return;
+      }
+      res.status(500).json({ error: 'Erreur lors de l’initialisation du paiement OpenPay.' });
+    }
+  });
+
+  // 7. Server-side OpenPay Status Verification (Customer)
+  app.post('/api/orders/:orderNumber/verify-payment', async (req: Request, res: Response) => {
+    try {
+      const orderNumber = String(req.params.orderNumber || '').trim().toUpperCase();
+      const body = req.body as Record<string, unknown>;
+      const accessCode = typeof body.accessCode === 'string' ? body.accessCode : undefined;
+      const phoneLast4 = typeof body.phoneLast4 === 'string' ? body.phoneLast4 : undefined;
+
+      const store = await readStore();
+      const order = store.orders.find((o) => o.orderNumber === orderNumber);
+      if (!order) {
+        res.status(404).json({ error: 'Commande introuvable.' });
+        return;
+      }
+
+      if (!verifySecretAccess(order.accessCode, order.customerPhone, accessCode, phoneLast4)) {
+        res.status(403).json({ error: 'Accès non autorisé.' });
+        return;
+      }
+
+      if (order.payment.isSimulation) {
+        res.json({ order: toPublicOrderView(order) });
+        return;
+      }
+
+      if (!order.payment.openpayReference) {
+        res.status(400).json({
+          error:
+            order.payment.manualPaymentLinkUrl || order.payment.mode === 'openpay_link'
+              ? 'Paiement par lien OpenPay en attente de confirmation via callback webhook ou vérification avec référence OpenPay.'
+              : 'Aucune référence de transaction OpenPay associée à cette commande.',
+        });
+        return;
+      }
+
+      const tx = await fetchOpenPayTransactionStatus(order.payment.openpayReference);
+      const mapped = mapOpenPayStatus(tx.status);
+      const amountMatches = Number(tx.amount) === order.totalXaf;
+      const currencyMatches = (tx.currency || 'XAF').toUpperCase() === 'XAF';
+
+      const nextStatus: PaymentStatus =
+        mapped === 'payment_confirmed'
+          ? amountMatches && currencyMatches
+            ? 'payment_confirmed'
+            : 'pending_verification'
+          : mapped;
+
+      const updated = await mutateStore((draft) => {
+        const target = draft.orders.find((o) => o.orderNumber === orderNumber);
+        if (!target) return null;
+        target.paymentStatus = nextStatus;
+        target.payment.lastGatewayMessage =
+          nextStatus === 'payment_confirmed'
+            ? tx.message || 'Paiement vérifié et confirmé par OpenPay.'
+            : mapped === 'payment_confirmed' && (!amountMatches || !currencyMatches)
+              ? 'Montant ou devise retourné par OpenPay non conforme. Vérification manuelle requise.'
+              : tx.message || `Statut OpenPay : ${tx.status}`;
+        target.payment.lastCheckedAt = new Date().toISOString();
+        target.payment.verifiedByOpenPay = nextStatus === 'payment_confirmed';
+        target.updatedAt = new Date().toISOString();
+        return target;
+      });
+
+      res.json({ order: updated ? toPublicOrderView(updated) : null });
+    } catch (err) {
+      if (err instanceof OpenPayError) {
+        res.status(err.statusCode >= 400 && err.statusCode < 600 ? err.statusCode : 502).json({
+          error: err.message,
+          code: err.code,
+        });
+        return;
+      }
+      res.status(500).json({ error: 'Impossible de vérifier le statut auprès d’OpenPay.' });
+    }
+  });
+
+  // 8. Admin Auth Routes
+  app.get('/api/admin/auth/status', async (_req: Request, res: Response) => {
+    const status = await getAdminAuthStatus();
+    res.json(status);
+  });
+
+  app.post('/api/admin/auth/setup', async (req: Request, res: Response) => {
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const result = await setupInitialAdminPassword(password);
+    if (!result.ok) {
+      res.status(400).json({ error: result.error });
+      return;
+    }
+    const session = issueAdminToken();
+    res.status(201).json(session);
+  });
+
+  app.post('/api/admin/auth/login', async (req: Request, res: Response) => {
+    const status = await getAdminAuthStatus();
+    if (status.needsSetup) {
+      res.status(409).json({
+        error: 'Aucun mot de passe administrateur configuré. Utilisez l’écran de configuration initiale.',
+      });
+      return;
+    }
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const valid = await verifyAdminCredentials(password);
+    if (!valid) {
+      res.status(401).json({ error: 'Mot de passe administrateur incorrect.' });
+      return;
+    }
+    const session = issueAdminToken();
+    res.json(session);
+  });
+
+  // 9. Protected Admin Routes
+  app.get('/api/admin/dashboard', requireAdmin, async (_req: Request, res: Response) => {
+    const store = await readStore();
+    const realOrders = store.orders.filter((o) => !o.payment.isSimulation);
+    const simOrders = store.orders.filter((o) => o.payment.isSimulation);
+    const confirmedRealRevenueXaf = realOrders
+      .filter((o) => o.paymentStatus === 'payment_confirmed')
+      .reduce((acc, o) => acc + o.totalXaf, 0);
+
+    res.json({
+      stats: {
+        totalRealOrders: realOrders.length,
+        confirmedRealOrders: realOrders.filter((o) => o.paymentStatus === 'payment_confirmed').length,
+        pendingRealOrders: realOrders.filter(
+          (o) =>
+            o.paymentStatus === 'awaiting_payment' ||
+            o.paymentStatus === 'pending_verification'
+        ).length,
+        confirmedRealRevenueXaf,
+        simulationOrdersCount: simOrders.length,
+        availableDishesCount: store.dishes.filter((d) => d.available).length,
+        pendingReservationsCount: store.reservations.filter((r) => r.status === 'pending').length,
+      },
+      orders: store.orders,
+      reservations: store.reservations,
+      dishes: store.dishes,
+      settings: store.settings,
+      openpay: getOpenPayConfig(),
+    });
+  });
+
+  // Assign a manual OpenPay payment link (created from OpenPay partner dashboard) to an order
+  app.patch(
+    '/api/admin/orders/:orderNumber/payment-link',
+    requireAdmin,
+    async (req: Request, res: Response) => {
+      const orderNumber = String(req.params.orderNumber || '').trim().toUpperCase();
+      const rawUrl = typeof req.body?.manualPaymentLinkUrl === 'string' ? req.body.manualPaymentLinkUrl.trim() : '';
+      const note = typeof req.body?.manualLinkNote === 'string' ? req.body.manualLinkNote.trim().slice(0, 200) : '';
+      const optionalRef = typeof req.body?.openpayReference === 'string' ? req.body.openpayReference.trim() : '';
+
+      if (rawUrl && !sanitizeHttpsUrl(rawUrl)) {
+        res.status(400).json({
+          error: 'Le lien de paiement OpenPay doit être une URL HTTPS valide (ex: https://openpay.cg/pay/...).',
+        });
+        return;
+      }
+
+      const sanitized = rawUrl ? sanitizeHttpsUrl(rawUrl) : null;
+
+      const updated = await mutateStore((draft) => {
+        const target = draft.orders.find((o) => o.orderNumber === orderNumber);
+        if (!target) return null;
+
+        target.payment.manualPaymentLinkUrl = sanitized;
+        target.payment.manualLinkNote = note || null;
+        target.payment.manualLinkUpdatedAt = sanitized ? new Date().toISOString() : null;
+        if (optionalRef) {
+          target.payment.openpayReference = optionalRef;
+        }
+        if (sanitized && target.paymentStatus === 'awaiting_payment') {
+          target.paymentStatus = 'pending_verification';
+          target.payment.mode = 'manual_link';
+          target.payment.lastGatewayMessage =
+            'Lien de paiement OpenPay renseigné par le restaurant. En attente de règlement et vérification.';
+        }
+        target.updatedAt = new Date().toISOString();
+        return target;
+      });
+
+      if (!updated) {
+        res.status(404).json({ error: 'Commande introuvable.' });
+        return;
+      }
+      res.json({ order: updated });
+    }
+  );
+
+  // Admin can ONLY verify payment via OpenPay (never arbitrarily mark a real order as paid)
+  app.post(
+    '/api/admin/orders/:orderNumber/verify-payment',
+    requireAdmin,
+    async (req: Request, res: Response) => {
+      try {
+        const orderNumber = String(req.params.orderNumber || '').trim().toUpperCase();
+        const overrideRef =
+          typeof req.body?.openpayReference === 'string' ? req.body.openpayReference.trim() : '';
+        const store = await readStore();
+        const order = store.orders.find((o) => o.orderNumber === orderNumber);
+        if (!order) {
+          res.status(404).json({ error: 'Commande introuvable.' });
+          return;
+        }
+        if (order.payment.isSimulation) {
+          res.status(400).json({
+            error: 'Commande de simulation UI : aucune transaction OpenPay réelle à vérifier.',
+          });
+          return;
+        }
+        const referenceToVerify = overrideRef || order.payment.openpayReference;
+        if (!referenceToVerify) {
+          res.status(400).json({
+            error: 'Aucune référence OpenPay (PTXN...) enregistrée sur cette commande.',
+          });
+          return;
+        }
+
+        const tx = await fetchOpenPayTransactionStatus(referenceToVerify);
+        const mapped = mapOpenPayStatus(tx.status);
+        const amountMatches = Number(tx.amount) === order.totalXaf;
+        const currencyMatches = (tx.currency || 'XAF').toUpperCase() === 'XAF';
+
+        const nextStatus: PaymentStatus =
+          mapped === 'payment_confirmed'
+            ? amountMatches && currencyMatches
+              ? 'payment_confirmed'
+              : 'pending_verification'
+            : mapped;
+
+        const updated = await mutateStore((draft) => {
+          const target = draft.orders.find((o) => o.orderNumber === orderNumber);
+          if (!target) return null;
+          target.payment.openpayReference = referenceToVerify;
+          target.paymentStatus = nextStatus;
+          target.payment.verifiedByOpenPay = nextStatus === 'payment_confirmed';
+          target.payment.lastGatewayMessage =
+            tx.message || `Vérification OpenPay : ${tx.status}`;
+          target.payment.lastCheckedAt = new Date().toISOString();
+          target.updatedAt = new Date().toISOString();
+          return target;
+        });
+
+        res.json({ order: updated });
+      } catch (err) {
+        if (err instanceof OpenPayError) {
+          res.status(err.statusCode >= 400 && err.statusCode < 600 ? err.statusCode : 502).json({
+            error: err.message,
+          });
+          return;
+        }
+        res.status(500).json({ error: 'Erreur lors de la vérification OpenPay.' });
+      }
+    }
+  );
+
+  app.patch(
+    '/api/admin/orders/:orderNumber/fulfillment',
+    requireAdmin,
+    async (req: Request, res: Response) => {
+      const orderNumber = String(req.params.orderNumber || '').trim().toUpperCase();
+      const nextStatus = req.body?.fulfillmentStatus as FulfillmentStatus;
+      const validStatuses: FulfillmentStatus[] = [
+        'received',
+        'preparing',
+        'ready',
+        'delivered',
+        'cancelled',
+      ];
+      if (!validStatuses.includes(nextStatus)) {
+        res.status(400).json({ error: 'Statut de préparation invalide.' });
+        return;
+      }
+
+      const result = await mutateStore((draft) => {
+        const target = draft.orders.find((o) => o.orderNumber === orderNumber);
+        if (!target) return { ok: false as const, status: 404, error: 'Commande introuvable.' };
+
+        if (
+          nextStatus === 'delivered' &&
+          !target.payment.isSimulation &&
+          target.paymentStatus !== 'payment_confirmed'
+        ) {
+          return {
+            ok: false as const,
+            status: 409,
+            error:
+              'Impossible de marquer comme livrée une commande réelle dont le paiement OpenPay n’est pas confirmé.',
+          };
+        }
+
+        if (nextStatus === 'cancelled' && target.fulfillmentStatus !== 'cancelled') {
+          for (const item of target.items) {
+            const dish = draft.dishes.find((d) => d.id === item.dishId);
+            if (dish && dish.stockQuantity !== null) {
+              dish.stockQuantity += item.quantity;
+              dish.available = true;
+              dish.updatedAt = new Date().toISOString();
+            }
+          }
+        }
+
+        target.fulfillmentStatus = nextStatus;
+        target.updatedAt = new Date().toISOString();
+        return { ok: true as const, order: target };
+      });
+
+      if (!result.ok) {
+        res.status(result.status).json({ error: result.error });
+        return;
+      }
+      res.json({ order: result.order });
+    }
+  );
+
+  // Admin Reservations Management
+  app.patch(
+    '/api/admin/reservations/:reservationNumber',
+    requireAdmin,
+    async (req: Request, res: Response) => {
+      const reservationNumber = String(req.params.reservationNumber || '').trim().toUpperCase();
+      const status = req.body?.status as ReservationStatus;
+      const adminNote =
+        typeof req.body?.adminNote === 'string' ? req.body.adminNote.trim().slice(0, 240) : null;
+
+      if (status !== 'pending' && status !== 'confirmed' && status !== 'refused') {
+        res.status(400).json({ error: 'Statut de réservation invalide.' });
+        return;
+      }
+
+      const updated = await mutateStore((draft) => {
+        const target = draft.reservations.find((r) => r.reservationNumber === reservationNumber);
+        if (!target) return null;
+        target.status = status;
+        target.adminNote = adminNote;
+        target.updatedAt = new Date().toISOString();
+        return target;
+      });
+
+      if (!updated) {
+        res.status(404).json({ error: 'Réservation introuvable.' });
+        return;
+      }
+      res.json({ reservation: updated });
+    }
+  );
+
+  // Admin Menu CRUD
+  app.post('/api/admin/dishes', requireAdmin, async (req: Request, res: Response) => {
+    const body = req.body as Record<string, unknown>;
+    const name = typeof body.name === 'string' ? body.name.trim() : '';
+    const description = typeof body.description === 'string' ? body.description.trim() : '';
+    const priceXaf = Number(body.priceXaf);
+    const category = typeof body.category === 'string' ? body.category.trim() : '';
+    const stockQuantity =
+      body.stockQuantity === null || body.stockQuantity === '' || body.stockQuantity === undefined
+        ? null
+        : Number(body.stockQuantity);
+    const prepMinutes = Number(body.prepMinutes || 15);
+    const available = typeof body.available === 'boolean' ? body.available : true;
+    const isPopular = typeof body.isPopular === 'boolean' ? body.isPopular : false;
+
+    if (name.length < 2 || description.length < 5) {
+      res.status(400).json({ error: 'Nom et description du plat requis.' });
+      return;
+    }
+    if (!Number.isFinite(priceXaf) || priceXaf < 100) {
+      res.status(400).json({ error: 'Prix en FCFA invalide (minimum 100 FCFA).' });
+      return;
+    }
+    if (!category) {
+      res.status(400).json({ error: 'Catégorie de plat requise.' });
+      return;
+    }
+    if (stockQuantity !== null && (!Number.isInteger(stockQuantity) || stockQuantity < 0)) {
+      res.status(400).json({ error: 'Quantité en stock invalide.' });
+      return;
+    }
+
+    const result = await mutateStore((draft) => {
+      if (!draft.settings.categories.includes(category)) {
+        return { ok: false as const, error: 'Catégorie inconnue dans les paramètres du menu.' };
+      }
+
+      const dish: Dish = {
+        id: `dish-${crypto.randomBytes(4).toString('hex')}`,
+        name,
+        description,
+        priceXaf: Math.round(priceXaf),
+        category,
+        imageUrl: null,
+        available: stockQuantity === 0 ? false : available,
+        stockQuantity,
+        isPopular,
+        prepMinutes: Number.isFinite(prepMinutes) && prepMinutes > 0 ? Math.round(prepMinutes) : 15,
+        updatedAt: new Date().toISOString(),
+      };
+      draft.dishes.push(dish);
+      return { ok: true as const, dish };
+    });
+
+    if (!result.ok) {
+      res.status(400).json({ error: result.error });
+      return;
+    }
+
+    res.status(201).json({ dish: result.dish });
+  });
+
+  app.patch('/api/admin/dishes/:id', requireAdmin, async (req: Request, res: Response) => {
+    const id = String(req.params.id || '');
+    const body = req.body as Record<string, unknown>;
+
+    const result = await mutateStore((draft) => {
+      const dish = draft.dishes.find((d) => d.id === id);
+      if (!dish) return null;
+
+      if (typeof body.name === 'string' && body.name.trim().length >= 2) {
+        dish.name = body.name.trim();
+      }
+      if (typeof body.description === 'string' && body.description.trim().length >= 5) {
+        dish.description = body.description.trim();
+      }
+      if (body.priceXaf !== undefined) {
+        const p = Number(body.priceXaf);
+        if (Number.isFinite(p) && p >= 100) {
+          dish.priceXaf = Math.round(p);
+        }
+      }
+      if (typeof body.category === 'string' && draft.settings.categories.includes(body.category.trim())) {
+        dish.category = body.category.trim();
+      }
+      if (body.stockQuantity !== undefined) {
+        if (body.stockQuantity === null || body.stockQuantity === '') {
+          dish.stockQuantity = null;
+        } else {
+          const sq = Number(body.stockQuantity);
+          if (Number.isInteger(sq) && sq >= 0) {
+            dish.stockQuantity = sq;
+          }
+        }
+      }
+      if (typeof body.available === 'boolean') {
+        dish.available = body.available;
+      }
+      if (typeof body.isPopular === 'boolean') {
+        dish.isPopular = body.isPopular;
+      }
+      if (body.prepMinutes !== undefined) {
+        const pm = Number(body.prepMinutes);
+        if (Number.isFinite(pm) && pm >= 1) dish.prepMinutes = Math.round(pm);
+      }
+      dish.updatedAt = new Date().toISOString();
+      return dish;
+    });
+
+    if (!result) {
+      res.status(404).json({ error: 'Plat introuvable.' });
+      return;
+    }
+    res.json({ dish: result });
+  });
+
+  app.delete('/api/admin/dishes/:id', requireAdmin, async (req: Request, res: Response) => {
+    const id = String(req.params.id || '');
+    const deleted = await mutateStore((draft) => {
+      const idx = draft.dishes.findIndex((d) => d.id === id);
+      if (idx === -1) return false;
+      draft.dishes.splice(idx, 1);
+      if (draft.settings.dishOfTheDayId === id) {
+        draft.settings.dishOfTheDayId = draft.dishes[0]?.id || null;
+      }
+      return true;
+    });
+    if (!deleted) {
+      res.status(404).json({ error: 'Plat introuvable.' });
+      return;
+    }
+    res.json({ success: true });
+  });
+
+  // Admin Settings & Categories CRUD
+  app.patch('/api/admin/settings', requireAdmin, async (req: Request, res: Response) => {
+    const body = req.body as Record<string, unknown>;
+    const result = await mutateStore((draft) => {
+      if (body.deliveryFeeXaf !== undefined) {
+        const fee = Number(body.deliveryFeeXaf);
+        if (Number.isFinite(fee) && fee >= 0) {
+          draft.settings.deliveryFeeXaf = Math.round(fee);
+        }
+      }
+      if (body.dishOfTheDayId !== undefined) {
+        if (body.dishOfTheDayId === null || body.dishOfTheDayId === '') {
+          draft.settings.dishOfTheDayId = null;
+        } else if (draft.dishes.some((d) => d.id === body.dishOfTheDayId)) {
+          draft.settings.dishOfTheDayId = String(body.dishOfTheDayId);
+        }
+      }
+      if (typeof body.address === 'string' && body.address.trim()) {
+        draft.settings.address = body.address.trim();
+      }
+      if (typeof body.tagline === 'string' && body.tagline.trim()) {
+        draft.settings.tagline = body.tagline.trim();
+      }
+      if (typeof body.whatsappDemoNumber === 'string' && body.whatsappDemoNumber.trim()) {
+        draft.settings.whatsappDemoNumber = body.whatsappDemoNumber.trim();
+      }
+      if (Array.isArray(body.openingHours)) {
+        const validHours = body.openingHours
+          .filter((h) => h && typeof h === 'object' && typeof h.day === 'string' && typeof h.hours === 'string')
+          .map((h) => ({
+            day: String(h.day).trim(),
+            hours: String(h.hours).trim(),
+            closed: Boolean(h.closed),
+          }));
+        if (validHours.length > 0) {
+          draft.settings.openingHours = validHours;
+        }
+      }
+      if (
+        body.renameCategory &&
+        typeof body.renameCategory === 'object' &&
+        typeof (body.renameCategory as Record<string, unknown>).from === 'string' &&
+        typeof (body.renameCategory as Record<string, unknown>).to === 'string'
+      ) {
+        const fromCat = String((body.renameCategory as Record<string, unknown>).from).trim();
+        const toCat = String((body.renameCategory as Record<string, unknown>).to).trim();
+        if (fromCat && toCat && draft.settings.categories.includes(fromCat)) {
+          draft.settings.categories = draft.settings.categories.map((c) =>
+            c === fromCat ? toCat : c
+          );
+          for (const dish of draft.dishes) {
+            if (dish.category === fromCat) {
+              dish.category = toCat;
+              dish.updatedAt = new Date().toISOString();
+            }
+          }
+        }
+      }
+      if (Array.isArray(body.categories)) {
+        const cleanCats = Array.from(
+          new Set(
+            body.categories
+              .filter((c) => typeof c === 'string')
+              .map((c) => c.trim())
+              .filter(Boolean)
+          )
+        );
+        if (cleanCats.length === 0) {
+          return { ok: false as const, error: 'Au moins une catégorie de menu est requise.' };
+        }
+        draft.settings.categories = cleanCats;
+      }
+      draft.settings.updatedAt = new Date().toISOString();
+      return { ok: true as const, settings: draft.settings };
+    });
+
+    if (!result.ok) {
+      res.status(400).json({ error: result.error });
+      return;
+    }
+    res.json({ settings: result.settings });
+  });
+
+  // 10. Frontend Delivery (Vite Dev Middleware vs Production Static)
+  if (!isProduction) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req: Request, res: Response) => {
+      const indexFile = path.join(distDir, 'index.html');
+      if (fs.existsSync(indexFile)) {
+        res.sendFile(indexFile);
+      } else {
+        res.status(404).send('Build frontend introuvable. Exécutez npm run build.');
+      }
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Le Jardin de Brazzaville serveur actif sur http://0.0.0.0:${PORT}`);
+  });
+}
+
+createApp().catch((err) => {
+  console.error('Échec du démarrage du serveur:', err);
+  process.exit(1);
+});

@@ -1,0 +1,8 @@
+{
+  "name": "Le Jardin de Brazzaville",
+  "description": "Application web de commande et de démonstration d'intégration Mobile Money OpenPay pour le restaurant fictif Le Jardin de Brazzaville.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
