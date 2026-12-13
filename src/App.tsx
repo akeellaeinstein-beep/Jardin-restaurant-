@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  BedDouble,
   Calendar,
   Clock,
   Home,
@@ -11,21 +12,32 @@ import {
   Star,
   UtensilsCrossed,
 } from 'lucide-react';
-import type { Dish, PublicOrderView, RestaurantSettings } from './shared/types';
-import { loadRestaurant, type AppRuntimeMode } from './client/api';
+import type { Dish, HotelRoom, PublicOrderView, RestaurantSettings } from './shared/types';
+import { loadEstablishment, type AppRuntimeMode } from './client/api';
 import { formatXaf, resolveAssetUrl } from './client/format';
 import { DishMedia } from './client/components/DishMedia';
 import { MenuPage } from './client/components/MenuPage';
 import { ReservationPage } from './client/components/ReservationPage';
+import { HotelPage } from './client/components/HotelPage';
 import { CheckoutPage, type CartItem } from './client/components/CheckoutPage';
 import { OrderTrackingView } from './client/components/OrderTrackingView';
+import { VerifyReceiptPage } from './client/components/VerifyReceiptPage';
 import { AdminPanel } from './client/components/AdminPanel';
 
-export type PageRoute = 'home' | 'menu' | 'reservation' | 'order' | 'tracking' | 'admin';
+export type PageRoute =
+  | 'home'
+  | 'menu'
+  | 'hotel'
+  | 'reservation'
+  | 'order'
+  | 'tracking'
+  | 'verify'
+  | 'admin';
 
 function parseRouteFromLocation(): {
   page: PageRoute;
   suiviOrder?: string;
+  verifyToken?: string;
 } {
   const hash = window.location.hash.replace(/^#/, '');
   const search = new URLSearchParams(window.location.search);
@@ -36,7 +48,11 @@ function parseRouteFromLocation(): {
     const cleanPath = rawPath.replace(/\/+$/, '') || '/';
     const hashParams = new URLSearchParams(rawQuery || '');
     const commande = hashParams.get('commande')?.toUpperCase() || querySuivi;
+    if (cleanPath.startsWith('/verifier/')) {
+      return { page: 'verify', verifyToken: cleanPath.slice('/verifier/'.length) };
+    }
     if (cleanPath === '/menu') return { page: 'menu' };
+    if (cleanPath === '/hotel') return { page: 'hotel' };
     if (cleanPath === '/reservation') return { page: 'reservation' };
     if (cleanPath === '/commander') return { page: 'order' };
     if (cleanPath === '/suivi') return { page: 'tracking', suiviOrder: commande };
@@ -45,7 +61,11 @@ function parseRouteFromLocation(): {
   }
 
   const pathname = window.location.pathname.replace(/\/+$/, '') || '/';
+  if (pathname.startsWith('/verifier/')) {
+    return { page: 'verify', verifyToken: pathname.slice('/verifier/'.length) };
+  }
   if (pathname === '/menu') return { page: 'menu' };
+  if (pathname === '/hotel') return { page: 'hotel' };
   if (pathname === '/reservation') return { page: 'reservation' };
   if (pathname === '/commander') return { page: 'order' };
   if (pathname === '/suivi') return { page: 'tracking', suiviOrder: querySuivi };
@@ -53,16 +73,20 @@ function parseRouteFromLocation(): {
   return { page: querySuivi ? 'tracking' : 'home', suiviOrder: querySuivi };
 }
 
-function routeToHash(page: PageRoute): string {
+function routeToHash(page: PageRoute, token?: string): string {
   switch (page) {
     case 'menu':
       return '#/menu';
+    case 'hotel':
+      return '#/hotel';
     case 'reservation':
       return '#/reservation';
     case 'order':
       return '#/commander';
     case 'tracking':
       return '#/suivi';
+    case 'verify':
+      return `#/verifier/${encodeURIComponent(token || '')}`;
     case 'admin':
       return '#/admin';
     case 'home':
@@ -72,11 +96,13 @@ function routeToHash(page: PageRoute): string {
 }
 
 export default function App() {
-  const [page, setPage] = useState<PageRoute>(() => parseRouteFromLocation().page);
+  const initialRoute = useMemo(() => parseRouteFromLocation(), []);
+  const [page, setPage] = useState<PageRoute>(initialRoute.page);
+  const [verifyToken, setVerifyToken] = useState<string>(initialRoute.verifyToken || '');
   const [runtimeMode, setRuntimeMode] = useState<AppRuntimeMode>('production');
   const [settings, setSettings] = useState<RestaurantSettings | null>(null);
   const [dishes, setDishes] = useState<Dish[]>([]);
-  const [openpayConfigured, setOpenpayConfigured] = useState(false);
+  const [rooms, setRooms] = useState<HotelRoom[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
 
@@ -86,14 +112,16 @@ export default function App() {
   const [lastOrder, setLastOrder] = useState<{
     orderNumber: string;
     accessCode: string;
-  } | null>(() => {
-    const parsed = parseRouteFromLocation();
-    return parsed.suiviOrder ? { orderNumber: parsed.suiviOrder, accessCode: '' } : null;
-  });
+  } | null>(() =>
+    initialRoute.suiviOrder ? { orderNumber: initialRoute.suiviOrder, accessCode: '' } : null
+  );
 
-  const navigate = useCallback((target: PageRoute) => {
+  const navigate = useCallback((target: PageRoute, token?: string) => {
     setPage(target);
-    const nextHash = routeToHash(target);
+    if (target === 'verify' && token) {
+      setVerifyToken(token);
+    }
+    const nextHash = routeToHash(target, token);
     if (window.location.hash !== nextHash) {
       window.location.hash = nextHash;
     }
@@ -104,6 +132,9 @@ export default function App() {
     const onHashChange = () => {
       const parsed = parseRouteFromLocation();
       setPage(parsed.page);
+      if (parsed.verifyToken !== undefined) {
+        setVerifyToken(parsed.verifyToken);
+      }
       if (parsed.suiviOrder) {
         setLastOrder({ orderNumber: parsed.suiviOrder, accessCode: '' });
       }
@@ -112,24 +143,24 @@ export default function App() {
     return () => window.removeEventListener('hashchange', onHashChange);
   }, []);
 
-  const fetchRestaurantData = useCallback(async () => {
+  const fetchEstablishmentData = useCallback(async () => {
     try {
-      const data = await loadRestaurant();
+      const data = await loadEstablishment();
       setRuntimeMode(data.mode);
       setSettings(data.settings);
       setDishes(data.dishes);
-      setOpenpayConfigured(data.openpayConfigured);
+      setRooms(data.rooms);
       setLoadError(null);
     } catch {
-      setLoadError('Impossible de charger les données du restaurant.');
+      setLoadError('Impossible de charger les données de l’établissement.');
     } finally {
       setLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    void fetchRestaurantData();
-  }, [fetchRestaurantData]);
+    void fetchEstablishmentData();
+  }, [fetchEstablishmentData]);
 
   const dishOfTheDay = useMemo(() => {
     if (!settings?.dishOfTheDayId) return null;
@@ -178,7 +209,7 @@ export default function App() {
 
   const handleOrderCreated = (order: PublicOrderView, accessCode: string) => {
     setLastOrder({ orderNumber: order.orderNumber, accessCode });
-    void fetchRestaurantData();
+    void fetchEstablishmentData();
   };
 
   const whatsappHref = useMemo(() => {
@@ -189,13 +220,23 @@ export default function App() {
     return `https://wa.me/${num}?text=${msg}`;
   }, [settings]);
 
-  const heroImageSrc = resolveAssetUrl('/src/assets/images/hero_jardin_brazza_1797000166350.jpg') || '';
+  const heroImageSrc =
+    resolveAssetUrl('/src/assets/images/hero_jardin_brazza_1797000166350.jpg') || '';
+
+  const navItems: [PageRoute, string][] = [
+    ['home', 'Accueil'],
+    ['menu', 'Menu'],
+    ...(settings?.hotelEnabled ? ([['hotel', 'Hôtel']] as [PageRoute, string][]) : []),
+    ['reservation', 'Tables'],
+    ['tracking', 'Suivi'],
+    ['admin', 'Admin'],
+  ];
 
   return (
     <div className="min-h-screen flex flex-col bg-[#FAF7F2] text-[#1A241E] pb-16 md:pb-0">
-      {/* Top Bar Contract: 3 zones (wordmark, 5 single-line links, 1 CTA) */}
+      {/* Top Bar: 3 zones (wordmark, single-line nav links, 1 primary CTA) */}
       <header className="sticky top-0 z-30 h-14 sm:h-16 bg-[#FAF7F2]/95 backdrop-blur-md border-b border-[#E5DEC9]">
-        <div className="max-w-7xl mx-auto h-full px-4 sm:px-6 flex items-center justify-between gap-8">
+        <div className="max-w-7xl mx-auto h-full px-4 sm:px-6 flex items-center justify-between gap-6">
           <a
             href="#/"
             onClick={(e) => {
@@ -207,16 +248,8 @@ export default function App() {
             Le Jardin de Brazzaville
           </a>
 
-          <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-[#46524B]">
-            {(
-              [
-                ['home', 'Accueil'],
-                ['menu', 'Menu'],
-                ['reservation', 'Réservation'],
-                ['tracking', 'Suivi'],
-                ['admin', 'Admin'],
-              ] as [PageRoute, string][]
-            ).map(([route, label]) => (
+          <nav className="hidden md:flex items-center gap-5 text-sm font-medium text-[#46524B]">
+            {navItems.map(([route, label]) => (
               <button
                 key={route}
                 type="button"
@@ -245,11 +278,11 @@ export default function App() {
         </div>
       </header>
 
-      {/* Transparent Mode Strip when running in static DEMO mode */}
+      {/* Transparent Mode Strip in Static Public Demo */}
       {!loading && runtimeMode === 'demo' && (
         <div className="bg-[#FCF7EC] border-b border-[#DEC895] px-4 py-2 text-center text-xs text-[#7A5714]">
-          <strong>MODE DÉMO PUBLIC :</strong> Données fictives enregistrées dans votre navigateur ·
-          Simulation de paiement uniquement (aucun argent transféré).
+          <strong>MODE DÉMO PUBLIC :</strong> Données fictives enregistrées localement dans votre
+          navigateur · Paiement par lien & vérification simulés localement.
         </div>
       )}
 
@@ -259,12 +292,12 @@ export default function App() {
           <div className="max-w-7xl mx-auto px-4 sm:px-6 py-20 text-center text-sm text-[#5A665E]">
             Chargement du Jardin de Brazzaville...
           </div>
-        ) : loadError ? (
+        ) : loadError || !settings ? (
           <div className="max-w-xl mx-auto px-4 py-16 text-center space-y-3">
             <p className="text-[#8C2B25] font-medium">{loadError}</p>
             <button
               type="button"
-              onClick={() => void fetchRestaurantData()}
+              onClick={() => void fetchEstablishmentData()}
               className="min-h-[44px] px-5 py-2 rounded-lg bg-[#163829] text-white text-sm font-semibold"
             >
               Réessayer
@@ -272,38 +305,49 @@ export default function App() {
           </div>
         ) : page === 'menu' ? (
           <MenuPage
-            categories={settings?.categories || []}
+            categories={settings.categories}
             dishes={dishes}
             cartCount={cartCount}
             justAddedId={justAddedId}
             onAddToCart={addToCart}
             onGoToCheckout={() => navigate('order')}
           />
+        ) : page === 'hotel' ? (
+          <HotelPage
+            runtimeMode={runtimeMode}
+            settings={settings}
+            rooms={rooms}
+            onOpenVerifyToken={(t) => navigate('verify', t)}
+          />
         ) : page === 'reservation' ? (
           <ReservationPage runtimeMode={runtimeMode} />
         ) : page === 'order' ? (
           <CheckoutPage
             runtimeMode={runtimeMode}
+            settings={settings}
             items={cart}
-            deliveryFeeXaf={settings?.deliveryFeeXaf || 0}
-            openpayConfigured={openpayConfigured}
             onUpdateQty={updateCartQty}
             onRemoveItem={removeCartItem}
             onClearCart={() => setCart([])}
             onGoToMenu={() => navigate('menu')}
             onGoToTracking={() => navigate('tracking')}
+            onOpenVerifyToken={(t) => navigate('verify', t)}
             onOrderCreated={handleOrderCreated}
           />
         ) : page === 'tracking' ? (
           <OrderTrackingView
             runtimeMode={runtimeMode}
+            settings={settings}
             initialOrderNumber={lastOrder?.orderNumber}
             initialAccessCode={lastOrder?.accessCode}
+            onOpenVerifyToken={(t) => navigate('verify', t)}
           />
+        ) : page === 'verify' ? (
+          <VerifyReceiptPage token={verifyToken} runtimeMode={runtimeMode} />
         ) : page === 'admin' ? (
           <AdminPanel
             runtimeMode={runtimeMode}
-            onRestaurantUpdated={() => void fetchRestaurantData()}
+            onRestaurantUpdated={() => void fetchEstablishmentData()}
           />
         ) : (
           /* PAGE ACCUEIL */
@@ -314,14 +358,14 @@ export default function App() {
                 <div className="lg:col-span-6 p-7 sm:p-10 lg:p-12 flex flex-col justify-between space-y-8">
                   <div className="space-y-4">
                     <p className="text-xs tracking-wide text-[#D4B46A] font-medium">
-                      Brazzaville · Cuisine congolaise · {runtimeMode === 'demo' ? 'Démo publique' : 'Commande & OpenPay'}
+                      Brazzaville · Restaurant{settings.hotelEnabled ? ' & Hôtel' : ''} · Paiement
+                      par lien & Reçu QR
                     </p>
                     <h1 className="font-display text-4xl sm:text-5xl lg:text-[3.4rem] font-semibold leading-[1.08] text-balance">
-                      Saveurs du Congo sous la véranda tropicale
+                      Saveurs du Congo & séjour sous la véranda tropicale
                     </h1>
                     <p className="text-sm sm:text-base text-[#DCE5DF] leading-relaxed max-w-xl">
-                      {settings?.tagline ||
-                        'Une table contemporaine au cœur de Brazzaville dédiée aux classiques mijotés, grillades au feu de bois et jus maison.'}
+                      {settings.tagline}
                     </p>
                   </div>
 
@@ -341,19 +385,22 @@ export default function App() {
                       >
                         Commander ({cartCount})
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => navigate('reservation')}
-                        className="min-h-[48px] px-5 py-3 rounded-lg border border-[#3B6B56] hover:bg-[#1E4A36] text-[#DCE5DF] text-sm font-medium whitespace-nowrap transition-colors"
-                      >
-                        Réserver une table
-                      </button>
+                      {settings.hotelEnabled && (
+                        <button
+                          type="button"
+                          onClick={() => navigate('hotel')}
+                          className="min-h-[48px] px-5 py-3 rounded-lg border border-[#3B6B56] hover:bg-[#1E4A36] text-[#DCE5DF] text-sm font-medium whitespace-nowrap transition-colors inline-flex items-center gap-2"
+                        >
+                          <BedDouble className="w-4 h-4" />
+                          <span>Réserver une chambre</span>
+                        </button>
+                      )}
                     </div>
 
                     <div className="pt-4 border-t border-[#295441] flex flex-wrap items-center gap-x-6 gap-y-2 text-xs text-[#C7D4CC]">
                       <span className="inline-flex items-center gap-1.5">
                         <MapPin className="w-3.5 h-3.5 text-[#D4B46A]" />
-                        {settings?.neighborhood} · Brazzaville (adresse fictive)
+                        {settings.neighborhood} · Brazzaville (adresse fictive)
                       </span>
                       <span className="inline-flex items-center gap-1.5">
                         <Clock className="w-3.5 h-3.5 text-[#D4B46A]" />
@@ -366,7 +413,7 @@ export default function App() {
                         className="inline-flex items-center gap-1.5 text-[#F1D58E] hover:underline"
                       >
                         <MessageCircle className="w-3.5 h-3.5" />
-                        WhatsApp Démo ({settings?.whatsappDemoNumber})
+                        WhatsApp Démo ({settings.whatsappDemoNumber})
                       </a>
                     </div>
                   </div>
@@ -502,6 +549,71 @@ export default function App() {
                   </div>
                 </div>
               )}
+
+              {/* Hotel Showcase Band when enabled */}
+              {settings.hotelEnabled && rooms.length > 0 && (
+                <div className="bg-white rounded-2xl border border-[#E5DEC9] p-6 sm:p-8 space-y-5">
+                  <div className="flex flex-wrap items-end justify-between gap-4">
+                    <div>
+                      <p className="text-xs font-semibold text-[#B68938]">Hébergement</p>
+                      <h2 className="font-display text-3xl font-semibold text-[#163829]">
+                        Chambres & Suites au Jardin
+                      </h2>
+                      <p className="text-sm text-[#5A665E]">
+                        Vérifiez les disponibilités par dates sans double réservation.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => navigate('hotel')}
+                      className="min-h-[44px] px-5 py-2 rounded-lg bg-[#163829] hover:bg-[#1E4A36] text-[#FAF7F2] text-xs font-semibold inline-flex items-center gap-2"
+                    >
+                      <BedDouble className="w-4 h-4" />
+                      <span>Voir les {rooms.length} chambres</span>
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
+                    {rooms.slice(0, 3).map((room) => (
+                      <div
+                        key={room.id}
+                        className="rounded-xl border border-[#E5DEC9] overflow-hidden bg-[#FAF7F2] flex flex-col justify-between"
+                      >
+                        <div>
+                          {room.imageUrl && (
+                            <img
+                              src={resolveAssetUrl(room.imageUrl) || ''}
+                              alt={room.name}
+                              referrerPolicy="no-referrer"
+                              className="w-full aspect-[4/3] object-cover"
+                            />
+                          )}
+                          <div className="p-4 space-y-1">
+                            <h3 className="font-display text-xl font-semibold text-[#163829]">
+                              {room.name}
+                            </h3>
+                            <p className="text-xs text-[#5A665E] line-clamp-2">
+                              {room.description}
+                            </p>
+                          </div>
+                        </div>
+                        <div className="px-4 pb-4 flex items-center justify-between text-xs">
+                          <span className="font-mono font-bold text-[#163829] tabular-nums">
+                            {formatXaf(room.pricePerNightXaf)} / nuit
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => navigate('hotel')}
+                            className="font-semibold text-[#163829] hover:underline"
+                          >
+                            Disponibilités →
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
             </section>
 
             {/* Hours & Info Band */}
@@ -512,7 +624,7 @@ export default function App() {
                     Horaires d’ouverture (Africa/Brazzaville)
                   </h2>
                   <div className="divide-y divide-[#EFEAE0]">
-                    {settings?.openingHours.map((h) => (
+                    {settings.openingHours.map((h) => (
                       <div key={h.day} className="py-2.5 flex justify-between text-sm">
                         <span className="font-medium text-[#1A241E]">{h.day}</span>
                         <span className="font-mono text-[#5A665E] tabular-nums">{h.hours}</span>
@@ -528,18 +640,18 @@ export default function App() {
                   <div className="space-y-2.5 text-sm text-[#4B5750]">
                     <p>
                       <strong className="text-[#1A241E]">Adresse fictive :</strong>{' '}
-                      {settings?.address}, {settings?.city}
+                      {settings.address}, {settings.city}
                     </p>
                     <p>
                       <strong className="text-[#1A241E]">Frais de livraison :</strong>{' '}
                       <span className="font-mono tabular-nums">
-                        {formatXaf(settings?.deliveryFeeXaf || 0)}
+                        {formatXaf(settings.deliveryFeeXaf)}
                       </span>{' '}
                       (retrait sur place gratuit)
                     </p>
                     <p>
                       <strong className="text-[#1A241E]">Email de démonstration :</strong>{' '}
-                      <span className="font-mono text-xs">{settings?.emailDemo}</span>
+                      <span className="font-mono text-xs">{settings.emailDemo}</span>
                     </p>
                   </div>
 
@@ -564,7 +676,7 @@ export default function App() {
                   </div>
 
                   <p className="text-xs text-[#5A665E] leading-relaxed pt-2 border-t border-[#EFEAE0]">
-                    {settings?.legalNotice}
+                    {settings.legalNotice}
                   </p>
                 </div>
               </div>
@@ -580,19 +692,24 @@ export default function App() {
             <p className="font-display text-lg text-[#FAF7F2]">Le Jardin de Brazzaville</p>
             <p>
               {runtimeMode === 'demo' ? 'Mode DEMO statique' : 'Mode PRODUCTION'} · Devise FCFA
-              (XAF) · Fuseau Africa/Brazzaville
+              (XAF) · Paiement par lien & Reçu PDF/QR
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-5">
             <button type="button" onClick={() => navigate('menu')} className="hover:text-[#F1D58E]">
               Menu
             </button>
+            {settings?.hotelEnabled && (
+              <button type="button" onClick={() => navigate('hotel')} className="hover:text-[#F1D58E]">
+                Hôtel
+              </button>
+            )}
             <button
               type="button"
               onClick={() => navigate('reservation')}
               className="hover:text-[#F1D58E]"
             >
-              Réservation
+              Tables
             </button>
             <button
               type="button"
@@ -646,13 +763,13 @@ export default function App() {
         </button>
         <button
           type="button"
-          onClick={() => navigate('reservation')}
+          onClick={() => navigate(settings?.hotelEnabled ? 'hotel' : 'reservation')}
           className={`flex flex-col items-center justify-center text-[10px] font-medium ${
-            page === 'reservation' ? 'text-[#163829]' : 'text-[#5A665E]'
+            page === 'hotel' || page === 'reservation' ? 'text-[#163829]' : 'text-[#5A665E]'
           }`}
         >
-          <Calendar className="w-4 h-4" />
-          <span>Réserver</span>
+          {settings?.hotelEnabled ? <BedDouble className="w-4 h-4" /> : <Calendar className="w-4 h-4" />}
+          <span>{settings?.hotelEnabled ? 'Hôtel' : 'Tables'}</span>
         </button>
         <button
           type="button"
@@ -668,7 +785,7 @@ export default function App() {
           type="button"
           onClick={() => navigate('tracking')}
           className={`flex flex-col items-center justify-center text-[10px] font-medium ${
-            page === 'tracking' ? 'text-[#163829]' : 'text-[#5A665E]'
+            page === 'tracking' || page === 'verify' ? 'text-[#163829]' : 'text-[#5A665E]'
           }`}
         >
           <Search className="w-4 h-4" />

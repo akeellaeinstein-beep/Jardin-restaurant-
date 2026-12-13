@@ -1,9 +1,13 @@
 import {
   DEFAULT_DISH_CATEGORIES,
   type Dish,
+  type HotelBooking,
+  type HotelRoom,
+  type PaymentMethodConfig,
   type Reservation,
   type RestaurantSettings,
 } from './types.ts';
+import { addDaysIso, getTodayBrazzavilleIso } from './hotelUtils.ts';
 
 export function createSeedDishes(now = new Date().toISOString()): Dish[] {
   return [
@@ -273,10 +277,99 @@ export function createSeedDishes(now = new Date().toISOString()): Dish[] {
   ];
 }
 
+export function createSeedPaymentMethods(): PaymentMethodConfig[] {
+  return [
+    {
+      id: 'pm-mtn-momo',
+      label: 'MTN Mobile Money (par lien valide)',
+      providerCode: 'MTN_MOMO',
+      enabled: false,
+      requiresPaymentLink: true,
+      defaultPaymentLinkUrl: null,
+      instructions:
+        'À activer uniquement lorsqu’un lien de paiement MTN Mobile Money valide est disponible (configuré par l’administrateur ou transmis par commande).',
+    },
+    {
+      id: 'pm-airtel-money',
+      label: 'Airtel Money (par lien valide)',
+      providerCode: 'AIRTEL_MONEY',
+      enabled: false,
+      requiresPaymentLink: true,
+      defaultPaymentLinkUrl: null,
+      instructions:
+        'À activer uniquement lorsqu’un lien de paiement Airtel Money valide est disponible (configuré par l’administrateur ou transmis par commande).',
+    },
+    {
+      id: 'pm-merchant-link',
+      label: 'Lien de paiement transmis par l’établissement',
+      providerCode: 'OTHER_LINK',
+      enabled: true,
+      requiresPaymentLink: true,
+      defaultPaymentLinkUrl: null,
+      instructions:
+        'Après enregistrement de votre demande, l’établissement vous transmet un lien de paiement HTTPS valide vérifié manuellement après règlement.',
+    },
+    {
+      id: 'pm-on-site',
+      label: 'Règlement sur place / à la remise',
+      providerCode: 'CASH_ON_SITE',
+      enabled: true,
+      requiresPaymentLink: false,
+      defaultPaymentLinkUrl: null,
+      instructions:
+        'Règlement au comptoir du restaurant, à la réception de l’hôtel ou auprès du livreur, validé par un reçu.',
+    },
+  ];
+}
+
+export function createSeedRooms(now = new Date().toISOString()): HotelRoom[] {
+  return [
+    {
+      id: 'room-veranda-standard',
+      name: 'Chambre Véranda Jardin',
+      description:
+        'Chambre calme ouverte sur les palmiers du jardin, bureau en teck, salle d’eau privative et petit déjeuner matinal inclus.',
+      pricePerNightXaf: 45000,
+      maxGuests: 2,
+      totalUnits: 3,
+      amenities: ['Climatisation', 'Wi-Fi', 'Bureau en teck', 'Petit déjeuner inclus'],
+      imageUrl: '/src/assets/images/room_veranda_standard_1797162088745.jpg',
+      available: true,
+      updatedAt: now,
+    },
+    {
+      id: 'room-jardin-deluxe',
+      name: 'Chambre Jardin Deluxe',
+      description:
+        'Spacieuse chambre lumineuse avec persiennes en bois exotique, tête de lit en raphia tressé et balcon privé sur le patio tropical.',
+      pricePerNightXaf: 68000,
+      maxGuests: 2,
+      totalUnits: 2,
+      amenities: ['Lit King Size', 'Balcon jardin', 'Climatisation', 'Wi-Fi', 'Petit déjeuner inclus'],
+      imageUrl: '/src/assets/images/room_jardin_deluxe_1797162088096.jpg',
+      available: true,
+      updatedAt: now,
+    },
+    {
+      id: 'room-suite-fleuve',
+      name: 'Suite Panoramique du Fleuve',
+      description:
+        'Suite haut de gamme avec coin salon en rotin, grande terrasse privative, espace de travail et accueil personnalisé.',
+      pricePerNightXaf: 115000,
+      maxGuests: 4,
+      totalUnits: 1,
+      amenities: ['Salon privé', 'Terrasse panoramique', 'Lit King Size', 'Coffre-fort', 'Petit déjeuner inclus'],
+      imageUrl: '/src/assets/images/room_suite_fleuve_1797162088742.jpg',
+      available: true,
+      updatedAt: now,
+    },
+  ];
+}
+
 export function createSeedSettings(now = new Date().toISOString()): RestaurantSettings {
   return {
     name: 'Le Jardin de Brazzaville',
-    tagline: 'Table congolaise contemporaine sous la véranda tropicale',
+    tagline: 'Table congolaise contemporaine & résidence de charme sous la véranda tropicale',
     address: '14 Avenue des Trois Martyrs (Adresse de démonstration fictive), Centre-Ville',
     neighborhood: 'Centre-Ville / Plateau',
     city: 'Brazzaville, République du Congo',
@@ -295,13 +388,18 @@ export function createSeedSettings(now = new Date().toISOString()): RestaurantSe
       { day: 'Samedi', hours: '08h00 – 23h30' },
       { day: 'Dimanche', hours: '08h00 – 22h00' },
     ],
+    hotelEnabled: true,
+    hotelCheckInTime: '14h00',
+    hotelCheckOutTime: '12h00',
+    paymentMethods: createSeedPaymentMethods(),
     legalNotice:
-      'Établissement fictif créé exclusivement pour la démonstration technique du parcours de commande, réservation et intégration OpenPay en République du Congo. Aucune livraison ni réservation réelle n’est effectuée.',
+      'Établissement fictif de démonstration technique pour la gestion de commandes restaurant, réservations d’hôtel, paiements par lien vérifiés manuellement et reçus PDF avec QR code en FCFA (XAF). Aucune prestation réelle ni encaissement réel n’est effectué sur la démo.',
     updatedAt: now,
   };
 }
 
 export function createDemoSeedReservations(now = new Date().toISOString()): Reservation[] {
+  const futureDate = addDaysIso(getTodayBrazzavilleIso(), 3);
   return [
     {
       id: 'res-demo-1',
@@ -310,13 +408,59 @@ export function createDemoSeedReservations(now = new Date().toISOString()): Rese
       customerName: 'Nadia Bemba (Exemple démo)',
       customerPhone: '242060000101',
       customerEmail: null,
-      date: '2026-12-15',
+      date: futureDate,
       time: '19:30',
       partySize: 4,
       notes: 'Table sous la véranda si possible.',
       status: 'confirmed',
       adminNote: 'Table 6 réservée (donnée fictive de démonstration).',
       isDemo: true,
+      createdAt: now,
+      updatedAt: now,
+    },
+  ];
+}
+
+export function createDemoSeedHotelBookings(now = new Date().toISOString()): HotelBooking[] {
+  const checkIn = addDaysIso(getTodayBrazzavilleIso(), 5);
+  const checkOut = addDaysIso(getTodayBrazzavilleIso(), 7);
+  return [
+    {
+      id: 'htl-demo-1',
+      bookingNumber: 'HTL-DEMO-101',
+      accessCode: 'HTL101',
+      receiptNumber: 'REC-HTL-DEMO-101',
+      verificationToken: 'demo-hotel-token-a1b2c3d4e5f60708',
+      clientSubmissionToken: 'seed-htl-demo-101',
+      roomId: 'room-jardin-deluxe',
+      roomName: 'Chambre Jardin Deluxe',
+      pricePerNightXaf: 68000,
+      checkIn,
+      checkOut,
+      nights: 2,
+      guests: 2,
+      customerName: 'Patrick Nkouka (Exemple démo)',
+      customerPhone: '242060000202',
+      customerEmail: null,
+      notes: 'Arrivée prévue vers 16h00.',
+      totalXaf: 136000,
+      currency: 'XAF',
+      status: 'confirmed',
+      adminNote: 'Séjour confirmé (donnée fictive de démonstration).',
+      paymentStatus: 'awaiting_payment',
+      payment: {
+        chosenMethodId: 'pm-merchant-link',
+        chosenMethodLabel: 'Lien de paiement transmis par l’établissement',
+        paymentLinkUrl: null,
+        paymentLinkNote: 'Exemple démo : lien HTTPS non encore attribué.',
+        paymentLinkUpdatedAt: null,
+        externalTransactionRef: null,
+        verifiedBy: null,
+        verifiedAt: null,
+        verifierNote: null,
+        isSimulation: true,
+        lastStatusMessage: 'Réservation de démonstration en attente de lien ou règlement.',
+      },
       createdAt: now,
       updatedAt: now,
     },

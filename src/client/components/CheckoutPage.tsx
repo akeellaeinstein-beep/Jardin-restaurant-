@@ -1,32 +1,35 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
   CheckCircle2,
   Copy,
+  Download,
   ExternalLink,
+  Link2,
   Loader2,
   Minus,
   Plus,
-  RefreshCw,
+  QrCode,
   ShieldCheck,
-  Smartphone,
   Trash2,
   UtensilsCrossed,
 } from 'lucide-react';
 import type {
   Dish,
   FulfillmentType,
-  OpenPayProvider,
+  PaymentStatus,
   PublicOrderView,
+  RestaurantSettings,
 } from '../../shared/types';
 import {
   createOrder,
-  payOrder,
-  verifyOrderPayment,
+  simulateTransactionUi,
+  updateTransactionPaymentMethod,
   type AppRuntimeMode,
 } from '../api';
-import { formatXaf, getPaymentStatusMeta } from '../format';
+import { formatBrazzavilleDateTime, formatXaf, getPaymentStatusMeta } from '../format';
+import { downloadOrderReceiptPdf } from '../receiptPdf';
 
 export interface CartItem {
   dish: Dish;
@@ -35,14 +38,14 @@ export interface CartItem {
 
 interface CheckoutPageProps {
   runtimeMode: AppRuntimeMode;
+  settings: RestaurantSettings;
   items: CartItem[];
-  deliveryFeeXaf: number;
-  openpayConfigured: boolean;
   onUpdateQty: (dishId: string, delta: number) => void;
   onRemoveItem: (dishId: string) => void;
   onClearCart: () => void;
   onGoToMenu: () => void;
   onGoToTracking: () => void;
+  onOpenVerifyToken: (token: string) => void;
   onOrderCreated: (order: PublicOrderView, accessCode: string) => void;
 }
 
@@ -50,14 +53,14 @@ type CheckoutStep = 'cart' | 'details' | 'review' | 'payment';
 
 export function CheckoutPage({
   runtimeMode,
+  settings,
   items,
-  deliveryFeeXaf,
-  openpayConfigured,
   onUpdateQty,
   onRemoveItem,
   onClearCart,
   onGoToMenu,
   onGoToTracking,
+  onOpenVerifyToken,
   onOrderCreated,
 }: CheckoutPageProps) {
   const [step, setStep] = useState<CheckoutStep>('cart');
@@ -66,6 +69,9 @@ export function CheckoutPage({
   const [customerPhone, setCustomerPhone] = useState('');
   const [deliveryAddress, setDeliveryAddress] = useState('');
   const [notes, setNotes] = useState('');
+
+  const enabledMethods = settings.paymentMethods.filter((m) => m.enabled);
+  const [paymentMethodId, setPaymentMethodId] = useState<string>(enabledMethods[0]?.id || '');
   const [submissionToken, setSubmissionToken] = useState(() => crypto.randomUUID());
 
   const [submittingOrder, setSubmittingOrder] = useState(false);
@@ -74,15 +80,18 @@ export function CheckoutPage({
   const [createdOrder, setCreatedOrder] = useState<PublicOrderView | null>(null);
   const [accessCode, setAccessCode] = useState('');
   const [copiedCode, setCopiedCode] = useState(false);
-
-  const [provider, setProvider] = useState<OpenPayProvider>('MTN');
-  const [momoPhone, setMomoPhone] = useState('');
   const [paying, setPaying] = useState(false);
-  const [verifying, setVerifying] = useState(false);
+  const [pdfBusy, setPdfBusy] = useState(false);
+
+  useEffect(() => {
+    if (!enabledMethods.some((m) => m.id === paymentMethodId)) {
+      setPaymentMethodId(enabledMethods[0]?.id || '');
+    }
+  }, [enabledMethods, paymentMethodId]);
 
   const subtotalXaf = items.reduce((sum, i) => sum + i.dish.priceXaf * i.quantity, 0);
   const effectiveDeliveryFee =
-    fulfillmentType === 'delivery' && items.length > 0 ? deliveryFeeXaf : 0;
+    fulfillmentType === 'delivery' && items.length > 0 ? settings.deliveryFeeXaf : 0;
   const totalXaf = subtotalXaf + effectiveDeliveryFee;
 
   const handleGoToReview = () => {
@@ -112,12 +121,12 @@ export function CheckoutPage({
         fulfillmentType,
         deliveryAddress: fulfillmentType === 'delivery' ? deliveryAddress.trim() : null,
         notes: notes.trim() || null,
+        paymentMethodId: paymentMethodId || undefined,
         clientSubmissionToken: submissionToken,
         items: items.map((i) => ({ dishId: i.dish.id, quantity: i.quantity })),
       });
       setCreatedOrder(data.order);
       setAccessCode(data.accessCode);
-      setMomoPhone(customerPhone.trim());
       setSubmissionToken(crypto.randomUUID());
       onClearCart();
       onOrderCreated(data.order, data.accessCode);
@@ -129,61 +138,47 @@ export function CheckoutPage({
     }
   };
 
-  const handleOpenPayAction = async (mode: 'openpay_push' | 'openpay_link') => {
+  const handleSwitchMethod = async (nextMethodId: string) => {
     if (!createdOrder) return;
     setErrorMsg(null);
     setPaying(true);
     try {
-      const data = await payOrder(createdOrder.orderNumber, {
+      const res = await updateTransactionPaymentMethod('order', createdOrder.orderNumber, {
         accessCode,
-        mode,
-        provider,
-        paymentPhoneNumber: momoPhone.trim() || customerPhone.trim(),
+        paymentMethodId: nextMethodId,
       });
-      setCreatedOrder(data.order);
+      if (res.order) setCreatedOrder(res.order);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Échec du paiement OpenPay.');
+      setErrorMsg(err instanceof Error ? err.message : 'Impossible de modifier le moyen.');
     } finally {
       setPaying(false);
     }
   };
 
-  const handleVerifyStatus = async () => {
-    if (!createdOrder) return;
-    setErrorMsg(null);
-    setVerifying(true);
-    try {
-      const data = await verifyOrderPayment(createdOrder.orderNumber, accessCode);
-      setCreatedOrder(data.order);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Vérification impossible.');
-    } finally {
-      setVerifying(false);
-    }
-  };
-
-  const handleSimulateUi = async (
-    simulationOutcome:
-      | 'awaiting_payment'
-      | 'payment_confirmed'
-      | 'payment_failed'
-      | 'payment_cancelled'
-  ) => {
+  const handleSimulateUi = async (simulationOutcome: PaymentStatus) => {
     if (!createdOrder) return;
     setErrorMsg(null);
     setPaying(true);
     try {
-      const data = await payOrder(createdOrder.orderNumber, {
+      const res = await simulateTransactionUi('order', createdOrder.orderNumber, {
         accessCode,
-        mode: 'simulation',
-        provider,
         simulationOutcome,
       });
-      setCreatedOrder(data.order);
+      if (res.order) setCreatedOrder(res.order);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Erreur de simulation.');
     } finally {
       setPaying(false);
+    }
+  };
+
+  const handleDownloadPdf = async () => {
+    if (!createdOrder) return;
+    setPdfBusy(true);
+    try {
+      await downloadOrderReceiptPdf(createdOrder, settings);
+    } finally {
+      setPdfBusy(false);
     }
   };
 
@@ -196,7 +191,7 @@ export function CheckoutPage({
       setCopiedCode(true);
       setTimeout(() => setCopiedCode(false), 2000);
     } catch {
-      // Ignore clipboard failure
+      // Ignore
     }
   };
 
@@ -223,9 +218,9 @@ export function CheckoutPage({
             </h1>
             <p className="text-xs sm:text-sm text-[#5A665E]">
               {step === 'cart' && '1. Vérifiez votre panier'}
-              {step === 'details' && '2. Coordonnées et mode de réception'}
+              {step === 'details' && '2. Coordonnées, livraison et moyen de paiement'}
               {step === 'review' && '3. Récapitulatif avant enregistrement'}
-              {step === 'payment' && `4. Règlement OpenPay · ${createdOrder?.orderNumber || ''}`}
+              {step === 'payment' && `4. Paiement par lien & Reçu PDF · ${createdOrder?.orderNumber || ''}`}
             </p>
           </div>
         </div>
@@ -327,7 +322,7 @@ export function CheckoutPage({
                   </div>
                   <div className="flex justify-between text-[#5A665E]">
                     <span>Frais de livraison (si livraison)</span>
-                    <span className="font-mono tabular-nums">{formatXaf(deliveryFeeXaf)}</span>
+                    <span className="font-mono tabular-nums">{formatXaf(settings.deliveryFeeXaf)}</span>
                   </div>
                 </div>
                 <button
@@ -364,7 +359,7 @@ export function CheckoutPage({
                 >
                   <span className="block">Livraison</span>
                   <span className="block text-xs opacity-80 font-mono tabular-nums">
-                    + {formatXaf(deliveryFeeXaf)}
+                    + {formatXaf(settings.deliveryFeeXaf)}
                   </span>
                 </button>
                 <button
@@ -429,6 +424,29 @@ export function CheckoutPage({
               )}
 
               <div>
+                <label htmlFor="order-payment-method" className="block text-xs font-medium mb-1.5 text-[#5A665E]">
+                  Moyen de paiement souhaité
+                </label>
+                <select
+                  id="order-payment-method"
+                  value={paymentMethodId}
+                  onChange={(e) => setPaymentMethodId(e.target.value)}
+                  className="w-full min-h-[44px] px-3.5 py-2 rounded-lg border border-[#D7D0C0] bg-[#FAF7F2] text-sm"
+                >
+                  {enabledMethods.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.label}
+                    </option>
+                  ))}
+                </select>
+                {enabledMethods.find((m) => m.id === paymentMethodId)?.instructions && (
+                  <p className="text-[11px] text-[#5A665E] mt-1.5">
+                    {enabledMethods.find((m) => m.id === paymentMethodId)?.instructions}
+                  </p>
+                )}
+              </div>
+
+              <div>
                 <label htmlFor="order-notes" className="block text-xs font-medium mb-1.5 text-[#5A665E]">
                   Instructions (optionnel)
                 </label>
@@ -490,6 +508,10 @@ export function CheckoutPage({
                 ? `Livraison (${deliveryAddress})`
                 : 'Retrait sur place'}
             </p>
+            <p>
+              <strong>Moyen de paiement :</strong>{' '}
+              {enabledMethods.find((m) => m.id === paymentMethodId)?.label || 'Non spécifié'}
+            </p>
           </div>
 
           <div className="border-t border-[#E5DEC9] pt-3 space-y-2">
@@ -525,12 +547,12 @@ export function CheckoutPage({
             className="w-full min-h-[48px] px-5 py-3 rounded-lg bg-[#163829] hover:bg-[#1E4A36] disabled:opacity-60 text-[#FAF7F2] text-sm font-semibold flex items-center justify-center gap-2"
           >
             {submittingOrder && <Loader2 className="w-4 h-4 animate-spin" />}
-            <span>Enregistrer la commande et accéder au paiement</span>
+            <span>Enregistrer la commande et générer le reçu</span>
           </button>
         </div>
       )}
 
-      {/* STEP 4: PAYMENT & MANUAL LINK + API + SIMULATION */}
+      {/* STEP 4: LINK-BASED PAYMENT, PDF RECEIPT & QR */}
       {step === 'payment' && createdOrder && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
           <div className="lg:col-span-6 space-y-4">
@@ -540,6 +562,9 @@ export function CheckoutPage({
                   <p className="text-xs text-[#5A665E]">Référence unique</p>
                   <p className="font-mono text-xl font-bold text-[#163829] tabular-nums">
                     {createdOrder.orderNumber}
+                  </p>
+                  <p className="text-[11px] text-[#5A665E] mt-0.5">
+                    Reçu : <span className="font-mono">{createdOrder.receiptNumber}</span>
                   </p>
                 </div>
                 <div className="text-right">
@@ -551,7 +576,7 @@ export function CheckoutPage({
               </div>
 
               <div className="flex items-center justify-between pt-2 border-t border-[#E5DEC9]">
-                <span className="text-sm text-[#5A665E]">Montant total</span>
+                <span className="text-sm text-[#5A665E]">Montant dû</span>
                 <span className="font-mono text-lg font-bold text-[#163829] tabular-nums">
                   {formatXaf(createdOrder.totalXaf)}
                 </span>
@@ -574,6 +599,26 @@ export function CheckoutPage({
                   Ouvrir le suivi
                 </button>
               </div>
+
+              <div className="flex flex-wrap gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={pdfBusy}
+                  onClick={handleDownloadPdf}
+                  className="flex-1 min-h-[44px] px-3.5 py-2 rounded-lg bg-[#163829] hover:bg-[#1E4A36] text-[#FAF7F2] text-xs font-semibold inline-flex items-center justify-center gap-2"
+                >
+                  <Download className="w-4 h-4" />
+                  <span>{pdfBusy ? 'Génération...' : 'Télécharger reçu PDF'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onOpenVerifyToken(createdOrder.verificationToken)}
+                  className="min-h-[44px] px-3.5 py-2 rounded-lg border border-[#D7D0C0] bg-white hover:bg-[#FAF7F2] text-xs font-semibold inline-flex items-center gap-1.5"
+                >
+                  <QrCode className="w-4 h-4" />
+                  <span>Vérifier QR</span>
+                </button>
+              </div>
             </div>
 
             {(() => {
@@ -585,51 +630,37 @@ export function CheckoutPage({
                 <div className={`p-5 rounded-2xl border space-y-2 ${statusMeta.toneClass}`}>
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-sm font-semibold">{statusMeta.label}</span>
-                    {createdOrder.payment.verifiedByOpenPay && <ShieldCheck className="w-4 h-4" />}
+                    {createdOrder.paymentStatus === 'payment_confirmed' &&
+                      !createdOrder.payment.isSimulation && <ShieldCheck className="w-4 h-4" />}
                   </div>
                   <p className="text-xs leading-relaxed">{statusMeta.description}</p>
-                  {createdOrder.payment.openpayReference && (
-                    <p className="text-xs font-mono">
-                      Réf. OpenPay : {createdOrder.payment.openpayReference}
+                  <p className="text-xs">
+                    <strong>Moyen choisi :</strong>{' '}
+                    {createdOrder.payment.chosenMethodLabel || 'Non spécifié'}
+                  </p>
+                  {createdOrder.payment.verifiedBy && createdOrder.payment.verifiedAt && (
+                    <p className="text-xs font-medium">
+                      Vérifié par <strong>{createdOrder.payment.verifiedBy}</strong> le{' '}
+                      {formatBrazzavilleDateTime(createdOrder.payment.verifiedAt)}
                     </p>
                   )}
-                  {(createdOrder.payment.manualPaymentLinkUrl ||
-                    createdOrder.payment.paymentLinkUrl) && (
-                    <div className="pt-2 space-y-1.5">
-                      <a
-                        href={
-                          createdOrder.payment.manualPaymentLinkUrl ||
-                          createdOrder.payment.paymentLinkUrl ||
-                          '#'
-                        }
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="min-h-[44px] px-4 py-2.5 rounded-lg bg-[#163829] text-[#FAF7F2] text-xs font-semibold inline-flex items-center gap-2"
-                      >
-                        <span>Payer via le lien OpenPay</span>
-                        <ExternalLink className="w-3.5 h-3.5" />
-                      </a>
-                      {createdOrder.payment.manualLinkNote && (
-                        <p className="text-xs">{createdOrder.payment.manualLinkNote}</p>
-                      )}
-                    </div>
-                  )}
-                  {!createdOrder.payment.isSimulation &&
-                    createdOrder.payment.openpayReference &&
+
+                  {createdOrder.payment.paymentLinkUrl &&
                     createdOrder.paymentStatus !== 'payment_confirmed' && (
-                      <button
-                        type="button"
-                        disabled={verifying}
-                        onClick={handleVerifyStatus}
-                        className="mt-2 w-full min-h-[44px] px-3 py-2 rounded-lg bg-white/85 hover:bg-white text-[#1A241E] border border-black/10 text-xs font-semibold flex items-center justify-center gap-2"
-                      >
-                        {verifying ? (
-                          <Loader2 className="w-4 h-4 animate-spin" />
-                        ) : (
-                          <RefreshCw className="w-4 h-4" />
+                      <div className="pt-2 space-y-1.5">
+                        <a
+                          href={createdOrder.payment.paymentLinkUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="min-h-[44px] px-4 py-2.5 rounded-lg bg-[#163829] text-[#FAF7F2] text-xs font-semibold inline-flex items-center gap-2"
+                        >
+                          <span>Ouvrir le lien de paiement</span>
+                          <ExternalLink className="w-3.5 h-3.5" />
+                        </a>
+                        {createdOrder.payment.paymentLinkNote && (
+                          <p className="text-xs">{createdOrder.payment.paymentLinkNote}</p>
                         )}
-                        <span>Actualiser le statut auprès d’OpenPay</span>
-                      </button>
+                      </div>
                     )}
                 </div>
               );
@@ -637,144 +668,94 @@ export function CheckoutPage({
           </div>
 
           <div className="lg:col-span-6 space-y-4">
-            {/* Manual Link workflow note + Production OpenPay API */}
             <div className="bg-white p-5 rounded-2xl border border-[#E5DEC9] space-y-4">
               <div className="space-y-1">
                 <h2 className="font-semibold text-sm text-[#163829] flex items-center gap-2">
-                  <Smartphone className="w-4 h-4" />
-                  <span>Paiement OpenPay (Tableau de bord ou API)</span>
+                  <Link2 className="w-4 h-4" />
+                  <span>Paiement par lien & vérification manuelle</span>
                 </h2>
                 <p className="text-xs text-[#5A665E] leading-relaxed">
-                  Pour la première version, le restaurant peut créer un lien de paiement depuis son
-                  tableau de bord OpenPay et l’associer à votre commande{' '}
-                  <strong className="font-mono">{createdOrder.orderNumber}</strong> : il apparaîtra
-                  automatiquement dans votre page <strong>Suivi de commande</strong>.
+                  Cette version n’utilise aucune API de paiement automatique. Lorsqu’un lien HTTPS
+                  valide est associé à votre commande{' '}
+                  <strong className="font-mono">{createdOrder.orderNumber}</strong>, le bouton
+                  « Ouvrir le lien de paiement » apparaît ici et dans le <strong>Suivi</strong>.
+                  Après votre règlement, l’établissement vérifie la réception puis valide votre reçu.
                 </p>
               </div>
 
-              {runtimeMode === 'demo' ? (
-                <p className="text-xs text-[#7A5714] bg-[#FCF7EC] border border-[#DEC895] p-3 rounded-lg">
-                  Mode DEMO sans backend : aucun appel réel vers OpenPay n’est envoyé. Vous pouvez
-                  tester l’attribution d’un lien depuis l’Admin de démonstration ou utiliser la
-                  simulation ci-dessous.
-                </p>
-              ) : (
-                <>
-                  {!openpayConfigured && (
-                    <p className="text-xs text-[#7A5714] bg-[#F3E9D2] border border-[#DEC895] p-3 rounded-lg">
-                      Clé serveur <code className="font-mono">OPENPAY_API_KEY</code> non configurée
-                      : les appels directs API ci-dessous renverront une erreur jusqu’à son ajout.
-                    </p>
-                  )}
-
-                  <div className="grid grid-cols-2 gap-2.5">
-                    <button
-                      type="button"
-                      onClick={() => setProvider('MTN')}
-                      className={`min-h-[44px] px-3 py-2 rounded-lg border text-sm font-medium ${
-                        provider === 'MTN'
-                          ? 'bg-[#163829] text-[#FAF7F2] border-[#163829]'
-                          : 'bg-[#FAF7F2] text-[#1A241E] border-[#E5DEC9]'
-                      }`}
-                    >
-                      MTN Mobile Money
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setProvider('AIRTEL')}
-                      className={`min-h-[44px] px-3 py-2 rounded-lg border text-sm font-medium ${
-                        provider === 'AIRTEL'
-                          ? 'bg-[#163829] text-[#FAF7F2] border-[#163829]'
-                          : 'bg-[#FAF7F2] text-[#1A241E] border-[#E5DEC9]'
-                      }`}
-                    >
-                      Airtel Money
-                    </button>
+              {enabledMethods.length > 0 && createdOrder.paymentStatus !== 'payment_confirmed' && (
+                <div className="space-y-2 pt-2 border-t border-[#E5DEC9]">
+                  <p className="text-xs font-medium text-[#5A665E]">
+                    Moyen de paiement configuré par l’établissement :
+                  </p>
+                  <div className="flex flex-wrap gap-2">
+                    {enabledMethods.map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        disabled={paying}
+                        onClick={() => void handleSwitchMethod(m.id)}
+                        className={`min-h-[40px] px-3 py-1.5 rounded-lg border text-xs font-medium ${
+                          createdOrder.payment.chosenMethodId === m.id
+                            ? 'bg-[#163829] text-[#FAF7F2] border-[#163829]'
+                            : 'bg-[#FAF7F2] text-[#1A241E] border-[#E5DEC9]'
+                        }`}
+                      >
+                        {m.label}
+                      </button>
+                    ))}
                   </div>
-
-                  <div>
-                    <label htmlFor="momo-phone-page" className="block text-xs font-medium mb-1">
-                      Numéro Mobile Money (242XXXXXXXXX)
-                    </label>
-                    <input
-                      id="momo-phone-page"
-                      type="tel"
-                      inputMode="tel"
-                      value={momoPhone}
-                      onChange={(e) => setMomoPhone(e.target.value)}
-                      placeholder="242061234567"
-                      className="w-full min-h-[44px] px-3.5 py-2 rounded-lg border border-[#D7D0C0] bg-[#FAF7F2] text-sm font-mono"
-                    />
-                  </div>
-
-                  <div className="space-y-2">
-                    <button
-                      type="button"
-                      disabled={paying}
-                      onClick={() => handleOpenPayAction('openpay_push')}
-                      className="w-full min-h-[48px] px-4 py-2.5 rounded-lg bg-[#163829] hover:bg-[#1E4A36] disabled:opacity-60 text-[#FAF7F2] text-sm font-semibold flex items-center justify-center gap-2"
-                    >
-                      {paying && <Loader2 className="w-4 h-4 animate-spin" />}
-                      <span>Envoyer demande Mobile Money ({provider})</span>
-                    </button>
-                    <button
-                      type="button"
-                      disabled={paying}
-                      onClick={() => handleOpenPayAction('openpay_link')}
-                      className="w-full min-h-[44px] px-4 py-2 rounded-lg border border-[#163829] text-[#163829] hover:bg-[#F3EFE6] disabled:opacity-60 text-xs font-semibold"
-                    >
-                      Générer un lien de paiement via API OpenPay
-                    </button>
-                  </div>
-                </>
+                </div>
               )}
             </div>
 
-            {/* Isolated Simulation Box */}
-            <div className="p-5 rounded-2xl border border-dashed border-[#B68938] bg-[#FCF7EC] space-y-3">
-              <div className="space-y-1">
-                <p className="text-xs font-bold tracking-wide text-[#7A5714]">
-                  SIMULATION — AUCUN ARGENT TRANSFÉRÉ
-                </p>
-                <p className="text-xs text-[#6B5A34] leading-relaxed">
-                  Mode de démonstration isolé : aucune requête OpenPay réelle n’est envoyée.
-                </p>
+            {runtimeMode === 'demo' && (
+              <div className="p-5 rounded-2xl border border-dashed border-[#B68938] bg-[#FCF7EC] space-y-3">
+                <div className="space-y-1">
+                  <p className="text-xs font-bold tracking-wide text-[#7A5714]">
+                    SIMULATION — AUCUN ARGENT TRANSFÉRÉ
+                  </p>
+                  <p className="text-xs text-[#6B5A34] leading-relaxed">
+                    Tests d’interface en mode démo local. Pour tester la vraie vérification manuelle,
+                    utilisez l’onglet Administration.
+                  </p>
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    disabled={paying}
+                    onClick={() => handleSimulateUi('payment_confirmed')}
+                    className="min-h-[44px] px-2.5 py-2 rounded-lg bg-white border border-[#DEC895] hover:bg-[#F7EED8] text-xs font-medium"
+                  >
+                    Simuler succès UI
+                  </button>
+                  <button
+                    type="button"
+                    disabled={paying}
+                    onClick={() => handleSimulateUi('payment_failed')}
+                    className="min-h-[44px] px-2.5 py-2 rounded-lg bg-white border border-[#DEC895] hover:bg-[#F7EED8] text-xs font-medium"
+                  >
+                    Simuler échec UI
+                  </button>
+                  <button
+                    type="button"
+                    disabled={paying}
+                    onClick={() => handleSimulateUi('awaiting_payment')}
+                    className="min-h-[44px] px-2.5 py-2 rounded-lg bg-white border border-[#DEC895] hover:bg-[#F7EED8] text-xs font-medium"
+                  >
+                    Simuler attente UI
+                  </button>
+                  <button
+                    type="button"
+                    disabled={paying}
+                    onClick={() => handleSimulateUi('payment_cancelled')}
+                    className="min-h-[44px] px-2.5 py-2 rounded-lg bg-white border border-[#DEC895] hover:bg-[#F7EED8] text-xs font-medium"
+                  >
+                    Simuler annulation UI
+                  </button>
+                </div>
               </div>
-              <div className="grid grid-cols-2 gap-2">
-                <button
-                  type="button"
-                  disabled={paying}
-                  onClick={() => handleSimulateUi('payment_confirmed')}
-                  className="min-h-[44px] px-2.5 py-2 rounded-lg bg-white border border-[#DEC895] hover:bg-[#F7EED8] text-xs font-medium"
-                >
-                  Simuler succès UI
-                </button>
-                <button
-                  type="button"
-                  disabled={paying}
-                  onClick={() => handleSimulateUi('payment_failed')}
-                  className="min-h-[44px] px-2.5 py-2 rounded-lg bg-white border border-[#DEC895] hover:bg-[#F7EED8] text-xs font-medium"
-                >
-                  Simuler échec UI
-                </button>
-                <button
-                  type="button"
-                  disabled={paying}
-                  onClick={() => handleSimulateUi('awaiting_payment')}
-                  className="min-h-[44px] px-2.5 py-2 rounded-lg bg-white border border-[#DEC895] hover:bg-[#F7EED8] text-xs font-medium"
-                >
-                  Simuler attente UI
-                </button>
-                <button
-                  type="button"
-                  disabled={paying}
-                  onClick={() => handleSimulateUi('payment_cancelled')}
-                  className="min-h-[44px] px-2.5 py-2 rounded-lg bg-white border border-[#DEC895] hover:bg-[#F7EED8] text-xs font-medium"
-                >
-                  Simuler annulation UI
-                </button>
-              </div>
-            </div>
+            )}
           </div>
         </div>
       )}

@@ -1,12 +1,22 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { createSeedDishes, createSeedSettings } from '../shared/seed.ts';
+import {
+  createSeedDishes,
+  createSeedPaymentMethods,
+  createSeedRooms,
+  createSeedSettings,
+} from '../shared/seed.ts';
 import {
   DEFAULT_DISH_CATEGORIES,
   type Dish,
+  type HotelBooking,
+  type HotelRoom,
   type Order,
+  type PaymentStatus,
   type Reservation,
   type RestaurantSettings,
+  type TransactionPaymentDetails,
 } from '../shared/types.ts';
 
 export interface StoreData {
@@ -14,8 +24,9 @@ export interface StoreData {
   dishes: Dish[];
   orders: Order[];
   reservations: Reservation[];
+  rooms: HotelRoom[];
+  hotelBookings: HotelBooking[];
   adminPasswordHash: string | null;
-  processedWebhooks: string[];
 }
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
@@ -28,19 +39,38 @@ function createInitialStore(): StoreData {
     dishes: createSeedDishes(now),
     orders: [],
     reservations: [],
+    rooms: createSeedRooms(now),
+    hotelBookings: [],
     adminPasswordHash: null,
-    processedWebhooks: [],
   };
+}
+
+function normalizeLegacyPaymentStatus(raw: string | undefined): PaymentStatus {
+  switch (raw) {
+    case 'payment_confirmed':
+      return 'payment_confirmed';
+    case 'payment_failed':
+      return 'payment_failed';
+    case 'payment_cancelled':
+      return 'payment_cancelled';
+    case 'refunded':
+    case 'refund_pending':
+      return 'refunded';
+    case 'awaiting_payment':
+    case 'pending_verification':
+    default:
+      return 'awaiting_payment';
+  }
 }
 
 function migrateExistingStoreNonDestructively(parsed: StoreData): StoreData {
   const now = new Date().toISOString();
   if (!Array.isArray(parsed.orders)) parsed.orders = [];
   if (!Array.isArray(parsed.reservations)) parsed.reservations = [];
-  if (!Array.isArray(parsed.processedWebhooks)) parsed.processedWebhooks = [];
+  if (!Array.isArray(parsed.rooms)) parsed.rooms = createSeedRooms(now);
+  if (!Array.isArray(parsed.hotelBookings)) parsed.hotelBookings = [];
   if (typeof parsed.adminPasswordHash === 'undefined') parsed.adminPasswordHash = null;
 
-  // Migrate categories if missing from older store.json
   if (!Array.isArray(parsed.settings.categories) || parsed.settings.categories.length === 0) {
     parsed.settings.categories = [...DEFAULT_DISH_CATEGORIES];
     for (const dish of parsed.dishes) {
@@ -50,25 +80,84 @@ function migrateExistingStoreNonDestructively(parsed: StoreData): StoreData {
     }
   }
 
-  // Ensure new seed dishes (e.g. Petit déjeuner, Glaces) exist if absent
-  const existingIds = new Set(parsed.dishes.map((d) => d.id));
+  if (typeof parsed.settings.hotelEnabled !== 'boolean') {
+    parsed.settings.hotelEnabled = true;
+  }
+  if (!parsed.settings.hotelCheckInTime) {
+    parsed.settings.hotelCheckInTime = '14h00';
+  }
+  if (!parsed.settings.hotelCheckOutTime) {
+    parsed.settings.hotelCheckOutTime = '12h00';
+  }
+  if (!Array.isArray(parsed.settings.paymentMethods) || parsed.settings.paymentMethods.length === 0) {
+    parsed.settings.paymentMethods = createSeedPaymentMethods();
+  }
+
+  // Ensure seed dishes exist
+  const existingDishIds = new Set(parsed.dishes.map((d) => d.id));
   for (const seedDish of createSeedDishes(now)) {
-    if (!existingIds.has(seedDish.id)) {
+    if (!existingDishIds.has(seedDish.id)) {
       parsed.dishes.push(seedDish);
     }
   }
 
-  // Ensure manual link fields exist on legacy orders
+  // Migrate legacy orders cleanly
   for (const order of parsed.orders) {
-    if (typeof order.payment.manualPaymentLinkUrl === 'undefined') {
-      order.payment.manualPaymentLinkUrl = null;
+    const legacyAny = order as unknown as Record<string, unknown>;
+    const legacyPay = (legacyAny.payment || {}) as Record<string, unknown>;
+
+    order.paymentStatus = normalizeLegacyPaymentStatus(
+      typeof legacyAny.paymentStatus === 'string' ? legacyAny.paymentStatus : undefined
+    );
+
+    if (typeof order.receiptNumber !== 'string' || !order.receiptNumber) {
+      order.receiptNumber = `REC-${order.orderNumber}`;
     }
-    if (typeof order.payment.manualLinkNote === 'undefined') {
-      order.payment.manualLinkNote = null;
+    if (typeof order.verificationToken !== 'string' || !order.verificationToken) {
+      order.verificationToken = crypto.randomBytes(16).toString('hex');
     }
-    if (typeof order.payment.manualLinkUpdatedAt === 'undefined') {
-      order.payment.manualLinkUpdatedAt = null;
-    }
+
+    const migratedPayment: TransactionPaymentDetails = {
+      chosenMethodId:
+        typeof legacyPay.chosenMethodId === 'string' ? legacyPay.chosenMethodId : null,
+      chosenMethodLabel:
+        typeof legacyPay.chosenMethodLabel === 'string' ? legacyPay.chosenMethodLabel : null,
+      paymentLinkUrl:
+        typeof legacyPay.paymentLinkUrl === 'string'
+          ? legacyPay.paymentLinkUrl
+          : typeof legacyPay.manualPaymentLinkUrl === 'string'
+            ? legacyPay.manualPaymentLinkUrl
+            : null,
+      paymentLinkNote:
+        typeof legacyPay.paymentLinkNote === 'string'
+          ? legacyPay.paymentLinkNote
+          : typeof legacyPay.manualLinkNote === 'string'
+            ? legacyPay.manualLinkNote
+            : null,
+      paymentLinkUpdatedAt:
+        typeof legacyPay.paymentLinkUpdatedAt === 'string'
+          ? legacyPay.paymentLinkUpdatedAt
+          : typeof legacyPay.manualLinkUpdatedAt === 'string'
+            ? legacyPay.manualLinkUpdatedAt
+            : null,
+      externalTransactionRef:
+        typeof legacyPay.externalTransactionRef === 'string'
+          ? legacyPay.externalTransactionRef
+          : typeof legacyPay.openpayReference === 'string'
+            ? legacyPay.openpayReference
+            : null,
+      verifiedBy: typeof legacyPay.verifiedBy === 'string' ? legacyPay.verifiedBy : null,
+      verifiedAt: typeof legacyPay.verifiedAt === 'string' ? legacyPay.verifiedAt : null,
+      verifierNote: typeof legacyPay.verifierNote === 'string' ? legacyPay.verifierNote : null,
+      isSimulation: Boolean(legacyPay.isSimulation),
+      lastStatusMessage:
+        typeof legacyPay.lastStatusMessage === 'string'
+          ? legacyPay.lastStatusMessage
+          : typeof legacyPay.lastGatewayMessage === 'string'
+            ? legacyPay.lastGatewayMessage
+            : null,
+    };
+    order.payment = migratedPayment;
   }
 
   return parsed;

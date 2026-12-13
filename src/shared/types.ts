@@ -31,6 +31,18 @@ export interface OpeningHour {
   closed?: boolean;
 }
 
+export type PaymentProviderCode = 'MTN_MOMO' | 'AIRTEL_MONEY' | 'CASH_ON_SITE' | 'OTHER_LINK';
+
+export interface PaymentMethodConfig {
+  id: string;
+  label: string;
+  providerCode: PaymentProviderCode;
+  enabled: boolean;
+  requiresPaymentLink: boolean;
+  defaultPaymentLinkUrl: string | null;
+  instructions: string;
+}
+
 export interface RestaurantSettings {
   name: string;
   tagline: string;
@@ -44,6 +56,10 @@ export interface RestaurantSettings {
   dishOfTheDayId: string | null;
   categories: string[];
   openingHours: OpeningHour[];
+  hotelEnabled: boolean;
+  hotelCheckInTime: string;
+  hotelCheckOutTime: string;
+  paymentMethods: PaymentMethodConfig[];
   legalNotice: string;
   updatedAt: string;
 }
@@ -52,11 +68,10 @@ export type FulfillmentType = 'pickup' | 'delivery';
 
 export type PaymentStatus =
   | 'awaiting_payment'
-  | 'pending_verification'
   | 'payment_confirmed'
   | 'payment_failed'
   | 'payment_cancelled'
-  | 'refund_pending';
+  | 'refunded';
 
 export type FulfillmentStatus =
   | 'received'
@@ -64,10 +79,6 @@ export type FulfillmentStatus =
   | 'ready'
   | 'delivered'
   | 'cancelled';
-
-export type OpenPayProvider = 'MTN' | 'AIRTEL';
-
-export type PaymentMode = 'openpay_push' | 'openpay_link' | 'manual_link' | 'simulation';
 
 export interface OrderItemSnapshot {
   dishId: string;
@@ -77,27 +88,26 @@ export interface OrderItemSnapshot {
   lineTotalXaf: number;
 }
 
-export interface OrderPaymentDetails {
-  mode: PaymentMode | null;
-  provider: OpenPayProvider | null;
-  paymentPhoneNumber: string | null;
-  openpayReference: string | null;
-  paymentLinkToken: string | null;
+export interface TransactionPaymentDetails {
+  chosenMethodId: string | null;
+  chosenMethodLabel: string | null;
   paymentLinkUrl: string | null;
-  manualPaymentLinkUrl: string | null;
-  manualLinkNote: string | null;
-  manualLinkUpdatedAt: string | null;
-  idempotencyKey: string | null;
-  lastGatewayMessage: string | null;
-  lastCheckedAt: string | null;
-  verifiedByOpenPay: boolean;
+  paymentLinkNote: string | null;
+  paymentLinkUpdatedAt: string | null;
+  externalTransactionRef: string | null;
+  verifiedBy: string | null;
+  verifiedAt: string | null;
+  verifierNote: string | null;
   isSimulation: boolean;
+  lastStatusMessage: string | null;
 }
 
 export interface Order {
   id: string;
   orderNumber: string;
   accessCode: string;
+  receiptNumber: string;
+  verificationToken: string;
   clientSubmissionToken: string;
   customerName: string;
   customerPhone: string;
@@ -111,13 +121,15 @@ export interface Order {
   currency: 'XAF';
   paymentStatus: PaymentStatus;
   fulfillmentStatus: FulfillmentStatus;
-  payment: OrderPaymentDetails;
+  payment: TransactionPaymentDetails;
   createdAt: string;
   updatedAt: string;
 }
 
 export interface PublicOrderView {
   orderNumber: string;
+  receiptNumber: string;
+  verificationToken: string;
   customerName: string;
   customerPhoneMasked: string;
   fulfillmentType: FulfillmentType;
@@ -130,7 +142,7 @@ export interface PublicOrderView {
   currency: 'XAF';
   paymentStatus: PaymentStatus;
   fulfillmentStatus: FulfillmentStatus;
-  payment: Omit<OrderPaymentDetails, 'idempotencyKey'>;
+  payment: TransactionPaymentDetails;
   createdAt: string;
   updatedAt: string;
 }
@@ -168,4 +180,106 @@ export interface PublicReservationView {
   isDemo: boolean;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface HotelRoom {
+  id: string;
+  name: string;
+  description: string;
+  pricePerNightXaf: number;
+  maxGuests: number;
+  totalUnits: number;
+  amenities: string[];
+  imageUrl: string | null;
+  available: boolean;
+  updatedAt: string;
+}
+
+export type HotelBookingStatus = 'pending' | 'confirmed' | 'refused' | 'cancelled';
+
+export interface HotelBooking {
+  id: string;
+  bookingNumber: string;
+  accessCode: string;
+  receiptNumber: string;
+  verificationToken: string;
+  clientSubmissionToken: string;
+  roomId: string;
+  roomName: string;
+  pricePerNightXaf: number;
+  checkIn: string;
+  checkOut: string;
+  nights: number;
+  guests: number;
+  customerName: string;
+  customerPhone: string;
+  customerEmail: string | null;
+  notes: string | null;
+  totalXaf: number;
+  currency: 'XAF';
+  status: HotelBookingStatus;
+  adminNote: string | null;
+  paymentStatus: PaymentStatus;
+  payment: TransactionPaymentDetails;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PublicHotelBookingView {
+  bookingNumber: string;
+  receiptNumber: string;
+  verificationToken: string;
+  roomId: string;
+  roomName: string;
+  pricePerNightXaf: number;
+  checkIn: string;
+  checkOut: string;
+  nights: number;
+  guests: number;
+  customerName: string;
+  customerPhoneMasked: string;
+  notes: string | null;
+  totalXaf: number;
+  currency: 'XAF';
+  status: HotelBookingStatus;
+  adminNote: string | null;
+  paymentStatus: PaymentStatus;
+  payment: TransactionPaymentDetails;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type TransactionKind = 'order' | 'hotel_booking';
+
+export interface ReceiptVerificationView {
+  receiptNumber: string;
+  reference: string;
+  kind: TransactionKind;
+  issuedAt: string;
+  merchantName: string;
+  merchantAddress: string;
+  merchantCity: string;
+  merchantContactLabel: string;
+  currency: 'XAF';
+  totalXaf: number;
+  paymentStatus: PaymentStatus;
+  chosenMethodLabel: string | null;
+  verifiedBy: string | null;
+  verifiedAt: string | null;
+  verifierNote: string | null;
+  isSimulation: boolean;
+  summaryItems: {
+    label: string;
+    quantityLabel: string;
+    amountXaf: number;
+  }[];
+  stayDates?: {
+    checkIn: string;
+    checkOut: string;
+    nights: number;
+  } | null;
+  extraFeeXaf?: number;
+  extraFeeLabel?: string | null;
+  bookingStatus?: HotelBookingStatus | null;
+  fulfillmentStatus?: FulfillmentStatus | null;
 }

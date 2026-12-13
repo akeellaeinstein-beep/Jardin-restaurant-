@@ -1,6 +1,6 @@
 {
   "name": "Le Jardin de Brazzaville",
-  "description": "Application web de commande et de démonstration d'intégration Mobile Money OpenPay pour le restaurant fictif Le Jardin de Brazzaville.",
+  "description": "Système de réservation restaurant et hôtel à Brazzaville : menu en FCFA, disponibilité des chambres, paiement par lien avec vérification manuelle et reçus PDF avec QR code.",
   "requestFramePermissions": [],
   "majorCapabilities": [
     "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"

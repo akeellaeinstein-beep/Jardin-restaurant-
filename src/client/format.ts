@@ -1,4 +1,9 @@
-import type { FulfillmentStatus, PaymentStatus, ReservationStatus } from '../shared/types';
+import type {
+  FulfillmentStatus,
+  HotelBookingStatus,
+  PaymentStatus,
+  ReservationStatus,
+} from '../shared/types';
 
 export function resolveAssetUrl(url: string | null): string | null {
   if (!url) return null;
@@ -71,26 +76,19 @@ export function getPaymentStatusMeta(
       return {
         label: 'En attente de paiement',
         description:
-          'Aucun règlement confirmé. Utilisez le lien de paiement OpenPay transmis ou initiez le paiement Mobile Money.',
-        toneClass: 'bg-[#F3E9D2] text-[#7A5714] border-[#DEC895]',
-      };
-    case 'pending_verification':
-      return {
-        label: 'Paiement en attente de vérification',
-        description:
-          'Lien ou demande OpenPay en cours. Un retour sur le site ne suffit pas : le statut est confirmé uniquement après vérification serveur auprès d’OpenPay.',
+          'Aucun règlement confirmé. Utilisez le lien de paiement transmis (si disponible) puis attendez la vérification manuelle par l’établissement. Revenir sur le site ne confirme pas le paiement.',
         toneClass: 'bg-[#F3E9D2] text-[#7A5714] border-[#DEC895]',
       };
     case 'payment_confirmed':
       return {
-        label: 'Paiement confirmé',
-        description: 'Transaction vérifiée et confirmée par OpenPay.',
+        label: 'Confirmé après vérification',
+        description: 'Paiement vérifié et validé manuellement par l’établissement.',
         toneClass: 'bg-[#E2EFE8] text-[#163829] border-[#B4D4C3]',
       };
     case 'payment_failed':
       return {
         label: 'Paiement échoué',
-        description: 'La transaction n’a pas abouti (refus, solde insuffisant ou délai expiré).',
+        description: 'La transaction n’a pas abouti lors de la vérification.',
         toneClass: 'bg-[#F9E6E4] text-[#8C2B25] border-[#E7C0BC]',
       };
     case 'payment_cancelled':
@@ -99,11 +97,11 @@ export function getPaymentStatusMeta(
         description: 'La demande de paiement a été annulée.',
         toneClass: 'bg-[#EFECE6] text-[#4F5752] border-[#D7D2C7]',
       };
-    case 'refund_pending':
+    case 'refunded':
       return {
-        label: 'Remboursement en attente',
-        description: 'Demande de remboursement en cours de suivi manuel.',
-        toneClass: 'bg-[#F3E9D2] text-[#7A5714] border-[#DEC895]',
+        label: 'Remboursé',
+        description: 'Remboursement enregistré et vérifié par l’établissement.',
+        toneClass: 'bg-[#EFECE6] text-[#4F5752] border-[#D7D2C7]',
       };
   }
 }
@@ -137,6 +135,35 @@ export function getReservationStatusMeta(status: ReservationStatus): {
       return {
         label: 'Refusée',
         toneClass: 'bg-[#F9E6E4] text-[#8C2B25] border-[#E7C0BC]',
+      };
+    case 'pending':
+    default:
+      return {
+        label: 'En attente',
+        toneClass: 'bg-[#F3E9D2] text-[#7A5714] border-[#DEC895]',
+      };
+  }
+}
+
+export function getHotelBookingStatusMeta(status: HotelBookingStatus): {
+  label: string;
+  toneClass: string;
+} {
+  switch (status) {
+    case 'confirmed':
+      return {
+        label: 'Confirmée',
+        toneClass: 'bg-[#E2EFE8] text-[#163829] border-[#B4D4C3]',
+      };
+    case 'refused':
+      return {
+        label: 'Refusée',
+        toneClass: 'bg-[#F9E6E4] text-[#8C2B25] border-[#E7C0BC]',
+      };
+    case 'cancelled':
+      return {
+        label: 'Annulée',
+        toneClass: 'bg-[#EFECE6] text-[#4F5752] border-[#D7D2C7]',
       };
     case 'pending':
     default:

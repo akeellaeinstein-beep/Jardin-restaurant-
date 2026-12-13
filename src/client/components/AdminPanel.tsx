@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
   AlertTriangle,
+  BedDouble,
   Calendar,
   Check,
+  Download,
   Edit3,
   Link2,
   Loader2,
@@ -17,22 +19,31 @@ import {
 import type {
   Dish,
   FulfillmentStatus,
+  HotelBookingStatus,
+  HotelRoom,
+  PaymentMethodConfig,
+  PaymentStatus,
   ReservationStatus,
   RestaurantSettings,
+  TransactionKind,
 } from '../../shared/types';
 import {
-  assignOrderPaymentLink,
+  assignTransactionPaymentLinkAdmin,
   createDishAdmin,
+  createRoomAdmin,
   deleteDishAdmin,
+  deleteRoomAdmin,
   getAdminAuthStatus,
   getAdminDashboard,
   loginAdmin,
   setupAdminPassword,
   updateDishAdmin,
+  updateHotelBookingStatusAdmin,
   updateOrderFulfillment,
   updateReservationStatus,
+  updateRoomAdmin,
   updateSettingsAdmin,
-  verifyOrderWithOpenPayAdmin,
+  verifyTransactionPaymentManualAdmin,
   type AdminDashboardData,
   type AppRuntimeMode,
 } from '../api';
@@ -40,19 +51,20 @@ import {
   formatBrazzavilleDateTime,
   formatXaf,
   getFulfillmentStatusLabel,
+  getHotelBookingStatusMeta,
   getPaymentStatusMeta,
   getReservationStatusMeta,
 } from '../format';
+import { downloadHotelBookingReceiptPdf, downloadOrderReceiptPdf } from '../receiptPdf';
 
 interface AdminPanelProps {
   runtimeMode: AppRuntimeMode;
   onRestaurantUpdated: () => void;
 }
 
-type AdminTab = 'dashboard' | 'orders' | 'reservations' | 'menu' | 'settings';
+type AdminTab = 'dashboard' | 'orders' | 'hotel' | 'reservations' | 'menu' | 'settings';
 
 export function AdminPanel({ runtimeMode, onRestaurantUpdated }: AdminPanelProps) {
-  // Keep admin token exclusively in React memory (never localStorage)
   const [token, setToken] = useState<string | null>(null);
   const [authStatus, setAuthStatus] = useState<{
     mode: 'env' | 'claimed' | 'unconfigured' | 'demo';
@@ -69,26 +81,40 @@ export function AdminPanel({ runtimeMode, onRestaurantUpdated }: AdminPanelProps
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
 
-  // Orders state
+  // Orders & Hotel transaction selection
   const [orderFilter, setOrderFilter] = useState<'all' | 'real' | 'simulation'>('all');
   const [selectedOrderNumber, setSelectedOrderNumber] = useState<string | null>(null);
-  const [verifyingOrder, setVerifyingOrder] = useState<string | null>(null);
-  const [manualLinkForm, setManualLinkForm] = useState({
+  const [selectedHotelBookingNum, setSelectedHotelBookingNum] = useState<string | null>(null);
+
+  const [linkForm, setLinkForm] = useState({
     url: '',
     note: '',
-    reference: '',
+    methodId: '',
+    externalRef: '',
+  });
+  const [verifyForm, setVerifyForm] = useState<{
+    status: PaymentStatus;
+    verifierName: string;
+    verifierNote: string;
+    externalRef: string;
+  }>({
+    status: 'payment_confirmed',
+    verifierName: '',
+    verifierNote: '',
+    externalRef: '',
   });
   const [savingLink, setSavingLink] = useState(false);
+  const [verifyingTx, setVerifyingTx] = useState(false);
 
-  // Reservations state
+  // Table Reservations notes
   const [resNotes, setResNotes] = useState<Record<string, string>>({});
+  const [hotelNotes, setHotelNotes] = useState<Record<string, string>>({});
 
-  // Categories management
+  // Categories
   const [newCategoryName, setNewCategoryName] = useState('');
-  const [renamingCategory, setRenamingCategory] = useState<{
-    from: string;
-    to: string;
-  } | null>(null);
+  const [renamingCategory, setRenamingCategory] = useState<{ from: string; to: string } | null>(
+    null
+  );
 
   // New dish form
   const [newDish, setNewDish] = useState({
@@ -101,7 +127,6 @@ export function AdminPanel({ runtimeMode, onRestaurantUpdated }: AdminPanelProps
   });
   const [creatingDish, setCreatingDish] = useState(false);
 
-  // Dish inline edits
   const [editingDishId, setEditingDishId] = useState<string | null>(null);
   const [editDishForm, setEditDishForm] = useState({
     priceXaf: '',
@@ -110,13 +135,28 @@ export function AdminPanel({ runtimeMode, onRestaurantUpdated }: AdminPanelProps
     category: '',
   });
 
-  // Settings form
+  // New room form & edit
+  const [newRoom, setNewRoom] = useState({
+    name: '',
+    description: '',
+    pricePerNightXaf: '55000',
+    maxGuests: '2',
+    totalUnits: '2',
+    amenities: 'Climatisation, Wi-Fi, Petit déjeuner inclus',
+  });
+  const [creatingRoom, setCreatingRoom] = useState(false);
+
+  // Settings & Payment Methods form
   const [settingsForm, setSettingsForm] = useState<{
     deliveryFeeXaf: string;
     address: string;
     tagline: string;
     whatsappDemoNumber: string;
+    hotelEnabled: boolean;
+    hotelCheckInTime: string;
+    hotelCheckOutTime: string;
     openingHours: RestaurantSettings['openingHours'];
+    paymentMethods: PaymentMethodConfig[];
   } | null>(null);
   const [savingSettings, setSavingSettings] = useState(false);
 
@@ -137,7 +177,11 @@ export function AdminPanel({ runtimeMode, onRestaurantUpdated }: AdminPanelProps
         address: data.settings.address,
         tagline: data.settings.tagline,
         whatsappDemoNumber: data.settings.whatsappDemoNumber,
+        hotelEnabled: data.settings.hotelEnabled,
+        hotelCheckInTime: data.settings.hotelCheckInTime,
+        hotelCheckOutTime: data.settings.hotelCheckOutTime,
         openingHours: data.settings.openingHours,
+        paymentMethods: data.settings.paymentMethods,
       });
       if (data.settings.categories.length > 0) {
         setNewDish((prev) =>
@@ -167,16 +211,42 @@ export function AdminPanel({ runtimeMode, onRestaurantUpdated }: AdminPanelProps
 
   const selectedOrder =
     dashboard?.orders.find((o) => o.orderNumber === selectedOrderNumber) || null;
+  const selectedBooking =
+    dashboard?.hotelBookings.find((b) => b.bookingNumber === selectedHotelBookingNum) || null;
 
   useEffect(() => {
-    if (selectedOrder) {
-      setManualLinkForm({
-        url: selectedOrder.payment.manualPaymentLinkUrl || '',
-        note: selectedOrder.payment.manualLinkNote || '',
-        reference: selectedOrder.payment.openpayReference || '',
+    if (activeTab === 'orders' && selectedOrder) {
+      setLinkForm({
+        url: selectedOrder.payment.paymentLinkUrl || '',
+        note: selectedOrder.payment.paymentLinkNote || '',
+        methodId: selectedOrder.payment.chosenMethodId || '',
+        externalRef: selectedOrder.payment.externalTransactionRef || '',
+      });
+      setVerifyForm({
+        status: selectedOrder.paymentStatus,
+        verifierName: selectedOrder.payment.verifiedBy || '',
+        verifierNote: selectedOrder.payment.verifierNote || '',
+        externalRef: selectedOrder.payment.externalTransactionRef || '',
       });
     }
-  }, [selectedOrder?.orderNumber]);
+  }, [activeTab, selectedOrder?.orderNumber]);
+
+  useEffect(() => {
+    if (activeTab === 'hotel' && selectedBooking) {
+      setLinkForm({
+        url: selectedBooking.payment.paymentLinkUrl || '',
+        note: selectedBooking.payment.paymentLinkNote || '',
+        methodId: selectedBooking.payment.chosenMethodId || '',
+        externalRef: selectedBooking.payment.externalTransactionRef || '',
+      });
+      setVerifyForm({
+        status: selectedBooking.paymentStatus,
+        verifierName: selectedBooking.payment.verifiedBy || '',
+        verifierNote: selectedBooking.payment.verifierNote || '',
+        externalRef: selectedBooking.payment.externalTransactionRef || '',
+      });
+    }
+  }, [activeTab, selectedBooking?.bookingNumber]);
 
   const handleAuthSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -216,42 +286,47 @@ export function AdminPanel({ runtimeMode, onRestaurantUpdated }: AdminPanelProps
     }
   };
 
-  const handleSaveManualLink = async (e: React.FormEvent) => {
+  const handleAssignLink = async (kind: TransactionKind, ref: string, e: React.FormEvent) => {
     e.preventDefault();
-    if (!token || !selectedOrder) return;
+    if (!token) return;
     setSavingLink(true);
     setActionError(null);
     setActionNotice(null);
     try {
-      await assignOrderPaymentLink(token, selectedOrder.orderNumber, {
-        manualPaymentLinkUrl: manualLinkForm.url,
-        manualLinkNote: manualLinkForm.note,
-        openpayReference: manualLinkForm.reference,
+      await assignTransactionPaymentLinkAdmin(token, kind, ref, {
+        paymentLinkUrl: linkForm.url,
+        paymentLinkNote: linkForm.note,
+        chosenMethodId: linkForm.methodId || undefined,
+        externalTransactionRef: linkForm.externalRef || undefined,
       });
-      setActionNotice(
-        `Lien OpenPay enregistré pour ${selectedOrder.orderNumber} et visible dans le suivi client.`
-      );
+      setActionNotice(`Lien de paiement mis à jour pour ${ref}.`);
       await loadDashboard(token);
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : 'Impossible d’enregistrer le lien.');
+      setActionError(err instanceof Error ? err.message : 'Enregistrement du lien impossible.');
     } finally {
       setSavingLink(false);
     }
   };
 
-  const handleVerifyOrderWithOpenPay = async (orderNumber: string) => {
+  const handleVerifyManual = async (kind: TransactionKind, ref: string, e: React.FormEvent) => {
+    e.preventDefault();
     if (!token) return;
-    setVerifyingOrder(orderNumber);
+    setVerifyingTx(true);
     setActionError(null);
     setActionNotice(null);
     try {
-      await verifyOrderWithOpenPayAdmin(token, orderNumber, manualLinkForm.reference || undefined);
-      setActionNotice(`Statut de ${orderNumber} actualisé auprès d’OpenPay.`);
+      await verifyTransactionPaymentManualAdmin(token, kind, ref, {
+        paymentStatus: verifyForm.status,
+        verifierName: verifyForm.verifierName,
+        verifierNote: verifyForm.verifierNote,
+        externalTransactionRef: verifyForm.externalRef,
+      });
+      setActionNotice(`Vérification manuelle enregistrée pour ${ref}.`);
       await loadDashboard(token);
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : 'Vérification OpenPay impossible.');
+      setActionError(err instanceof Error ? err.message : 'Vérification impossible.');
     } finally {
-      setVerifyingOrder(null);
+      setVerifyingTx(false);
     }
   };
 
@@ -269,6 +344,102 @@ export function AdminPanel({ runtimeMode, onRestaurantUpdated }: AdminPanelProps
       onRestaurantUpdated();
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Mise à jour impossible.');
+    }
+  };
+
+  const handleUpdateHotelBookingStatus = async (
+    bookingNumber: string,
+    status: HotelBookingStatus
+  ) => {
+    if (!token) return;
+    setActionError(null);
+    setActionNotice(null);
+    try {
+      await updateHotelBookingStatusAdmin(
+        token,
+        bookingNumber,
+        status,
+        hotelNotes[bookingNumber] || ''
+      );
+      setActionNotice(`Réservation hôtel ${bookingNumber} mise à jour.`);
+      await loadDashboard(token);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Mise à jour impossible.');
+    }
+  };
+
+  const handleToggleHotelModule = async () => {
+    if (!token || !dashboard) return;
+    setActionError(null);
+    setActionNotice(null);
+    try {
+      const next = !dashboard.settings.hotelEnabled;
+      await updateSettingsAdmin(token, { hotelEnabled: next });
+      setActionNotice(next ? 'Module Hôtel activé.' : 'Module Hôtel désactivé.');
+      await loadDashboard(token);
+      onRestaurantUpdated();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Modification impossible.');
+    }
+  };
+
+  const handleCreateRoom = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!token) return;
+    setCreatingRoom(true);
+    setActionError(null);
+    try {
+      await createRoomAdmin(token, {
+        name: newRoom.name,
+        description: newRoom.description,
+        pricePerNightXaf: Number(newRoom.pricePerNightXaf),
+        maxGuests: Number(newRoom.maxGuests),
+        totalUnits: Number(newRoom.totalUnits),
+        amenities: newRoom.amenities
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean),
+      });
+      setNewRoom({
+        name: '',
+        description: '',
+        pricePerNightXaf: '55000',
+        maxGuests: '2',
+        totalUnits: '2',
+        amenities: 'Climatisation, Wi-Fi, Petit déjeuner inclus',
+      });
+      setActionNotice('Nouvelle chambre ajoutée.');
+      await loadDashboard(token);
+      onRestaurantUpdated();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Création impossible.');
+    } finally {
+      setCreatingRoom(false);
+    }
+  };
+
+  const handleToggleRoomAvailability = async (room: HotelRoom) => {
+    if (!token) return;
+    setActionError(null);
+    try {
+      await updateRoomAdmin(token, room.id, { available: !room.available });
+      await loadDashboard(token);
+      onRestaurantUpdated();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Modification impossible.');
+    }
+  };
+
+  const handleDeleteRoom = async (room: HotelRoom) => {
+    if (!token) return;
+    setActionError(null);
+    try {
+      await deleteRoomAdmin(token, room.id);
+      setActionNotice(`Chambre « ${room.name} » supprimée.`);
+      await loadDashboard(token);
+      onRestaurantUpdated();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Suppression impossible.');
     }
   };
 
@@ -464,9 +635,13 @@ export function AdminPanel({ runtimeMode, onRestaurantUpdated }: AdminPanelProps
         address: settingsForm.address,
         tagline: settingsForm.tagline,
         whatsappDemoNumber: settingsForm.whatsappDemoNumber,
+        hotelEnabled: settingsForm.hotelEnabled,
+        hotelCheckInTime: settingsForm.hotelCheckInTime,
+        hotelCheckOutTime: settingsForm.hotelCheckOutTime,
         openingHours: settingsForm.openingHours,
+        paymentMethods: settingsForm.paymentMethods,
       });
-      setActionNotice('Paramètres du restaurant enregistrés.');
+      setActionNotice('Paramètres et moyens de paiement enregistrés.');
       await loadDashboard(token);
       onRestaurantUpdated();
     } catch (err) {
@@ -476,7 +651,7 @@ export function AdminPanel({ runtimeMode, onRestaurantUpdated }: AdminPanelProps
     }
   };
 
-  // Unauthenticated / Demo Gate
+  // Auth Gate
   if (!token) {
     return (
       <section className="max-w-md mx-auto px-4 py-12">
@@ -514,8 +689,9 @@ export function AdminPanel({ runtimeMode, onRestaurantUpdated }: AdminPanelProps
             <div className="space-y-4">
               <div className="p-3.5 rounded-xl bg-[#FCF7EC] border border-[#DEC895] text-xs text-[#7A5714] leading-relaxed">
                 <strong>Limitation importante :</strong> cette version statique (GitHub Pages /
-                DEMO) ne dispose d’aucun backend sécurisé. Aucun vrai mot de passe n’est vérifié
-                dans le navigateur et aucune donnée réelle n’est stockée ici.
+                DEMO) ne dispose d’aucun serveur backend. Aucune authentification réelle n’est
+                appliquée dans le navigateur et les modifications restent uniquement dans votre{' '}
+                <code className="font-mono">localStorage</code>.
               </div>
               <button
                 type="button"
@@ -594,13 +770,191 @@ export function AdminPanel({ runtimeMode, onRestaurantUpdated }: AdminPanelProps
       return true;
     }) || [];
 
+  const renderPaymentManagementBlock = (
+    kind: TransactionKind,
+    ref: string,
+    paymentStatus: PaymentStatus,
+    payment: NonNullable<typeof selectedOrder>['payment']
+  ) => {
+    const meta = getPaymentStatusMeta(paymentStatus, payment.isSimulation);
+    return (
+      <div className="space-y-4">
+        <div className={`p-3.5 rounded-xl border space-y-1.5 text-xs ${meta.toneClass}`}>
+          <div className="flex items-center justify-between">
+            <span className="font-semibold">{meta.label}</span>
+            {paymentStatus === 'payment_confirmed' && !payment.isSimulation && (
+              <ShieldCheck className="w-4 h-4" />
+            )}
+          </div>
+          <p>{meta.description}</p>
+          {payment.verifiedBy && payment.verifiedAt && (
+            <p className="font-medium">
+              Vérifié par <strong>{payment.verifiedBy}</strong> le{' '}
+              {formatBrazzavilleDateTime(payment.verifiedAt)}
+            </p>
+          )}
+        </div>
+
+        {/* Assign valid HTTPS Payment Link */}
+        <form
+          onSubmit={(e) => void handleAssignLink(kind, ref, e)}
+          className="p-4 rounded-xl bg-[#FAF7F2] border border-[#E5DEC9] space-y-3"
+        >
+          <p className="text-xs font-semibold text-[#163829] flex items-center gap-1.5">
+            <Link2 className="w-4 h-4" />
+            <span>Associer un lien de paiement HTTPS valide</span>
+          </p>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <div>
+              <label className="block text-[11px] text-[#5A665E] mb-1">Moyen de paiement</label>
+              <select
+                value={linkForm.methodId}
+                onChange={(e) => setLinkForm({ ...linkForm, methodId: e.target.value })}
+                className="w-full min-h-[40px] px-2.5 py-1.5 rounded-lg border border-[#D7D0C0] bg-white text-xs"
+              >
+                <option value="">-- Conserver --</option>
+                {dashboard?.settings.paymentMethods.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block text-[11px] text-[#5A665E] mb-1">
+                Référence transaction (optionnel)
+              </label>
+              <input
+                type="text"
+                placeholder="Ex: MOMO-..."
+                value={linkForm.externalRef}
+                onChange={(e) => setLinkForm({ ...linkForm, externalRef: e.target.value })}
+                className="w-full min-h-[40px] px-3 py-1.5 rounded-lg border border-[#D7D0C0] bg-white text-xs font-mono"
+              />
+            </div>
+          </div>
+          <div>
+            <label className="block text-[11px] text-[#5A665E] mb-1">
+              URL du lien de paiement (HTTPS uniquement — ne jamais inventer)
+            </label>
+            <input
+              type="url"
+              placeholder="https://..."
+              value={linkForm.url}
+              onChange={(e) => setLinkForm({ ...linkForm, url: e.target.value })}
+              className="w-full min-h-[40px] px-3 py-1.5 rounded-lg border border-[#D7D0C0] bg-white text-xs font-mono"
+            />
+          </div>
+          <div>
+            <label className="block text-[11px] text-[#5A665E] mb-1">
+              Note affichée au client (optionnel)
+            </label>
+            <input
+              type="text"
+              placeholder="Ex: Lien valable 24h"
+              value={linkForm.note}
+              onChange={(e) => setLinkForm({ ...linkForm, note: e.target.value })}
+              className="w-full min-h-[40px] px-3 py-1.5 rounded-lg border border-[#D7D0C0] bg-white text-xs"
+            />
+          </div>
+          <button
+            type="submit"
+            disabled={savingLink}
+            className="min-h-[40px] px-4 py-1.5 rounded-lg bg-[#163829] hover:bg-[#1E4A36] text-white text-xs font-semibold"
+          >
+            {savingLink ? 'Enregistrement...' : 'Enregistrer et afficher au client'}
+          </button>
+        </form>
+
+        {/* Manual Verification Form */}
+        <form
+          onSubmit={(e) => void handleVerifyManual(kind, ref, e)}
+          className="p-4 rounded-xl bg-white border border-[#D7D0C0] space-y-3"
+        >
+          <p className="text-xs font-semibold text-[#163829] flex items-center gap-1.5">
+            <ShieldCheck className="w-4 h-4 text-[#B68938]" />
+            <span>Procédure de vérification manuelle du paiement</span>
+          </p>
+          <p className="text-[11px] text-[#5A665E]">
+            Confirmez uniquement après avoir constaté l’encaissement réel (Mobile Money / caisse).
+            Le nom du vérificateur et la date sont enregistrés sur le reçu PDF et le QR code.
+          </p>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <div>
+              <label className="block text-[11px] text-[#5A665E] mb-1">Statut vérifié</label>
+              <select
+                value={verifyForm.status}
+                onChange={(e) =>
+                  setVerifyForm({ ...verifyForm, status: e.target.value as PaymentStatus })
+                }
+                className="w-full min-h-[40px] px-2.5 py-1.5 rounded-lg border border-[#D7D0C0] bg-[#FAF7F2] text-xs"
+              >
+                <option value="awaiting_payment">En attente de paiement</option>
+                <option value="payment_confirmed">Confirmé après vérification</option>
+                <option value="payment_failed">Paiement échoué</option>
+                <option value="payment_cancelled">Paiement annulé</option>
+                <option value="refunded">Remboursé</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-[11px] text-[#5A665E] mb-1">
+                Vérifié par (nom / rôle) *
+              </label>
+              <input
+                type="text"
+                placeholder="Ex: Caisse / Marc B."
+                value={verifyForm.verifierName}
+                onChange={(e) => setVerifyForm({ ...verifyForm, verifierName: e.target.value })}
+                className="w-full min-h-[40px] px-3 py-1.5 rounded-lg border border-[#D7D0C0] bg-[#FAF7F2] text-xs"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <div>
+              <label className="block text-[11px] text-[#5A665E] mb-1">
+                Réf. opérateur / reçu externe
+              </label>
+              <input
+                type="text"
+                placeholder="Ex: TXN-88412"
+                value={verifyForm.externalRef}
+                onChange={(e) => setVerifyForm({ ...verifyForm, externalRef: e.target.value })}
+                className="w-full min-h-[40px] px-3 py-1.5 rounded-lg border border-[#D7D0C0] bg-[#FAF7F2] text-xs font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] text-[#5A665E] mb-1">Note interne</label>
+              <input
+                type="text"
+                placeholder="Ex: Reçu SMS MTN vérifié"
+                value={verifyForm.verifierNote}
+                onChange={(e) => setVerifyForm({ ...verifyForm, verifierNote: e.target.value })}
+                className="w-full min-h-[40px] px-3 py-1.5 rounded-lg border border-[#D7D0C0] bg-[#FAF7F2] text-xs"
+              />
+            </div>
+          </div>
+
+          <button
+            type="submit"
+            disabled={verifyingTx}
+            className="min-h-[40px] px-4 py-1.5 rounded-lg bg-[#163829] hover:bg-[#1E4A36] text-white text-xs font-semibold"
+          >
+            {verifyingTx ? 'Validation...' : 'Enregistrer la vérification'}
+          </button>
+        </form>
+      </div>
+    );
+  };
+
   return (
     <section className="max-w-6xl mx-auto px-4 sm:px-6 py-8 space-y-6">
       {runtimeMode === 'demo' && (
         <div className="p-3.5 rounded-xl bg-[#FCF7EC] border border-[#DEC895] text-xs text-[#7A5714]">
           <strong>ADMINISTRATION DE DÉMONSTRATION :</strong> modifications enregistrées localement
-          dans votre navigateur (<code className="font-mono">localStorage</code>) sur des données
-          fictives. Pour une vraie protection et OpenPay en production, déployez le serveur Node.js.
+          dans votre navigateur (<code className="font-mono">localStorage</code>). Pour partager une
+          base commune entre appareils et protéger l’accès, utilisez le serveur Node.js.
         </div>
       )}
 
@@ -608,11 +962,10 @@ export function AdminPanel({ runtimeMode, onRestaurantUpdated }: AdminPanelProps
       <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#E5DEC9] pb-4">
         <div>
           <h1 className="font-display text-3xl font-semibold text-[#163829]">
-            Administration — Le Jardin de Brazzaville
+            Administration — {dashboard?.settings.name || 'Le Jardin de Brazzaville'}
           </h1>
           <p className="text-xs text-[#5A665E]">
-            Gestion des catégories, plats, réservations, liens de paiement OpenPay et frais de
-            livraison.
+            Restaurant, Hôtel activable, liens de paiement manuels, vérifications et reçus PDF/QR.
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -644,9 +997,10 @@ export function AdminPanel({ runtimeMode, onRestaurantUpdated }: AdminPanelProps
           [
             ['dashboard', 'Tableau de bord'],
             ['orders', `Commandes (${dashboard?.orders.length || 0})`],
-            ['reservations', `Réservations (${dashboard?.reservations.length || 0})`],
-            ['menu', `Plats & Catégories (${dashboard?.dishes.length || 0})`],
-            ['settings', 'Horaires & Livraison'],
+            ['hotel', `Hôtel (${dashboard?.hotelBookings.length || 0})`],
+            ['reservations', `Tables (${dashboard?.reservations.length || 0})`],
+            ['menu', `Menu (${dashboard?.dishes.length || 0})`],
+            ['settings', 'Paiements & Paramètres'],
           ] as [AdminTab, string][]
         ).map(([id, label]) => (
           <button
@@ -695,20 +1049,22 @@ export function AdminPanel({ runtimeMode, onRestaurantUpdated }: AdminPanelProps
               </p>
             </div>
             <div className="bg-white p-5 rounded-xl border border-[#E5DEC9]">
-              <p className="text-xs text-[#5A665E]">Recettes confirmées OpenPay</p>
+              <p className="text-xs text-[#5A665E]">Recettes vérifiées</p>
               <p className="font-mono text-2xl font-bold text-[#163829] tabular-nums mt-1">
                 {formatXaf(dashboard.stats.confirmedRealRevenueXaf)}
               </p>
               <p className="text-xs text-[#5A665E] mt-1">
-                {dashboard.stats.confirmedRealOrders} commande(s) vérifiée(s)
+                Confirmées manuellement (Resto + Hôtel)
               </p>
             </div>
             <div className="bg-white p-5 rounded-xl border border-[#E5DEC9]">
-              <p className="text-xs text-[#5A665E]">Réservations en attente</p>
+              <p className="text-xs text-[#5A665E]">Séjours Hôtel</p>
               <p className="font-mono text-2xl font-bold text-[#163829] tabular-nums mt-1">
-                {dashboard.stats.pendingReservationsCount}
+                {dashboard.stats.pendingHotelBookingsCount}
               </p>
-              <p className="text-xs text-[#5A665E] mt-1">À confirmer ou refuser</p>
+              <p className="text-xs text-[#5A665E] mt-1">
+                en attente · {dashboard.stats.confirmedHotelBookingsCount} confirmé(s)
+              </p>
             </div>
             <div className="bg-[#FCF7EC] p-5 rounded-xl border border-[#DEC895]">
               <p className="text-xs text-[#7A5714]">Tests Simulation / Démo</p>
@@ -719,39 +1075,36 @@ export function AdminPanel({ runtimeMode, onRestaurantUpdated }: AdminPanelProps
             </div>
           </div>
 
-          <div className="bg-white p-5 rounded-xl border border-[#E5DEC9] grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
-            <div className="p-3 rounded-lg bg-[#FAF7F2] border border-[#E5DEC9]">
-              <span className="text-[#5A665E] block">Mode actif</span>
-              <span className="font-semibold text-[#1A241E]">
-                {runtimeMode === 'demo' ? 'DEMO (statique local)' : 'PRODUCTION (serveur Express)'}
-              </span>
+          <div className="bg-white p-5 rounded-xl border border-[#E5DEC9] flex flex-wrap items-center justify-between gap-4">
+            <div className="space-y-1">
+              <p className="text-sm font-semibold text-[#163829] flex items-center gap-2">
+                <BedDouble className="w-4 h-4" />
+                <span>Module Hôtel : {dashboard.settings.hotelEnabled ? 'Activé' : 'Désactivé'}</span>
+              </p>
+              <p className="text-xs text-[#5A665E]">
+                {dashboard.rooms.length} catégorie(s) de chambres configurée(s) · Vérification
+                anti-double-réservation active.
+              </p>
             </div>
-            <div className="p-3 rounded-lg bg-[#FAF7F2] border border-[#E5DEC9]">
-              <span className="text-[#5A665E] block">Clé serveur OPENPAY_API_KEY</span>
-              <span className="font-semibold text-[#1A241E]">
-                {dashboard.openpay.configured ? 'Configurée côté serveur' : 'Non configurée'}
-              </span>
-            </div>
-            <div className="p-3 rounded-lg bg-[#FAF7F2] border border-[#E5DEC9]">
-              <span className="text-[#5A665E] block">Signature Webhook HMAC</span>
-              <span className="font-semibold text-[#1A241E]">
-                {dashboard.openpay.callbackSignatureConfigured
-                  ? 'Active'
-                  : 'Non activée (double vérif API active)'}
-              </span>
-            </div>
+            <button
+              type="button"
+              onClick={() => void handleToggleHotelModule()}
+              className="min-h-[42px] px-4 py-2 rounded-lg border border-[#163829] text-[#163829] hover:bg-[#F3EFE6] text-xs font-semibold"
+            >
+              {dashboard.settings.hotelEnabled ? 'Désactiver le module Hôtel' : 'Activer le module Hôtel'}
+            </button>
           </div>
         </div>
       )}
 
-      {/* TAB 2: ORDERS & MANUAL OPENPAY LINKS */}
+      {/* TAB 2: RESTAURANT ORDERS */}
       {dashboard && activeTab === 'orders' && (
         <div className="space-y-4">
           <div className="flex flex-wrap items-center gap-2">
             {(
               [
                 ['all', 'Toutes'],
-                ['real', 'Réelles OpenPay'],
+                ['real', 'Réelles'],
                 ['simulation', 'Simulations / Démo'],
               ] as const
             ).map(([k, lbl]) => (
@@ -771,7 +1124,7 @@ export function AdminPanel({ runtimeMode, onRestaurantUpdated }: AdminPanelProps
           </div>
 
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-            <div className="lg:col-span-6 bg-white rounded-xl border border-[#E5DEC9] divide-y divide-[#E5DEC9]">
+            <div className="lg:col-span-5 bg-white rounded-xl border border-[#E5DEC9] divide-y divide-[#E5DEC9]">
               {filteredOrders.length === 0 ? (
                 <p className="p-6 text-sm text-[#5A665E]">Aucune commande dans cette vue.</p>
               ) : (
@@ -808,22 +1161,32 @@ export function AdminPanel({ runtimeMode, onRestaurantUpdated }: AdminPanelProps
               )}
             </div>
 
-            <div className="lg:col-span-6">
+            <div className="lg:col-span-7">
               {selectedOrder ? (
                 <div className="bg-white p-5 rounded-xl border border-[#E5DEC9] space-y-4">
-                  <div className="flex items-start justify-between gap-2 border-b border-[#E5DEC9] pb-3">
+                  <div className="flex flex-wrap items-start justify-between gap-2 border-b border-[#E5DEC9] pb-3">
                     <div>
                       <p className="font-mono text-base font-bold text-[#163829]">
                         {selectedOrder.orderNumber}
                       </p>
                       <p className="text-xs text-[#5A665E]">
-                        Code suivi client :{' '}
-                        <span className="font-mono">{selectedOrder.accessCode}</span>
+                        Reçu <span className="font-mono">{selectedOrder.receiptNumber}</span> · Code
+                        client <span className="font-mono">{selectedOrder.accessCode}</span>
                       </p>
                     </div>
-                    <span className="font-mono text-base font-bold text-[#163829] tabular-nums">
-                      {formatXaf(selectedOrder.totalXaf)}
-                    </span>
+                    <div className="flex items-center gap-2">
+                      <span className="font-mono text-base font-bold text-[#163829] tabular-nums">
+                        {formatXaf(selectedOrder.totalXaf)}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void downloadOrderReceiptPdf(selectedOrder, dashboard.settings)}
+                        className="min-h-[38px] px-3 py-1.5 rounded-lg border border-[#163829] text-[#163829] text-xs font-semibold inline-flex items-center gap-1.5"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>PDF</span>
+                      </button>
+                    </div>
                   </div>
 
                   <div className="text-xs space-y-1 text-[#404C44]">
@@ -837,14 +1200,9 @@ export function AdminPanel({ runtimeMode, onRestaurantUpdated }: AdminPanelProps
                         ? `Livraison — ${selectedOrder.deliveryAddress}`
                         : 'Retrait sur place'}
                     </p>
-                    {selectedOrder.notes && (
-                      <p>
-                        <strong>Note :</strong> {selectedOrder.notes}
-                      </p>
-                    )}
                   </div>
 
-                  <div className="border-t border-[#E5DEC9] pt-3 space-y-1.5 text-xs">
+                  <div className="border-t border-[#E5DEC9] pt-3 space-y-1 text-xs">
                     {selectedOrder.items.map((i) => (
                       <div key={i.dishId} className="flex justify-between">
                         <span>
@@ -855,112 +1213,12 @@ export function AdminPanel({ runtimeMode, onRestaurantUpdated }: AdminPanelProps
                     ))}
                   </div>
 
-                  {/* Manual OpenPay Payment Link Assignment */}
-                  <form
-                    onSubmit={handleSaveManualLink}
-                    className="p-4 rounded-xl bg-[#FAF7F2] border border-[#E5DEC9] space-y-3"
-                  >
-                    <p className="text-xs font-semibold text-[#163829] flex items-center gap-1.5">
-                      <Link2 className="w-4 h-4" />
-                      <span>Lien de paiement OpenPay manuel (tableau de bord OpenPay)</span>
-                    </p>
-                    <div>
-                      <label className="block text-[11px] text-[#5A665E] mb-1">
-                        URL du lien OpenPay (HTTPS)
-                      </label>
-                      <input
-                        type="url"
-                        placeholder="https://openpay.cg/pay/..."
-                        value={manualLinkForm.url}
-                        onChange={(e) =>
-                          setManualLinkForm({ ...manualLinkForm, url: e.target.value })
-                        }
-                        className="w-full min-h-[40px] px-3 py-1.5 rounded-lg border border-[#D7D0C0] bg-white text-xs font-mono"
-                      />
-                    </div>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                      <div>
-                        <label className="block text-[11px] text-[#5A665E] mb-1">
-                          Référence OpenPay (optionnel)
-                        </label>
-                        <input
-                          type="text"
-                          placeholder="PTXN..."
-                          value={manualLinkForm.reference}
-                          onChange={(e) =>
-                            setManualLinkForm({ ...manualLinkForm, reference: e.target.value })
-                          }
-                          className="w-full min-h-[40px] px-3 py-1.5 rounded-lg border border-[#D7D0C0] bg-white text-xs font-mono"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-[11px] text-[#5A665E] mb-1">
-                          Message au client (optionnel)
-                        </label>
-                        <input
-                          type="text"
-                          placeholder="Lien valable 2h"
-                          value={manualLinkForm.note}
-                          onChange={(e) =>
-                            setManualLinkForm({ ...manualLinkForm, note: e.target.value })
-                          }
-                          className="w-full min-h-[40px] px-3 py-1.5 rounded-lg border border-[#D7D0C0] bg-white text-xs"
-                        />
-                      </div>
-                    </div>
-                    <button
-                      type="submit"
-                      disabled={savingLink}
-                      className="min-h-[40px] px-4 py-1.5 rounded-lg bg-[#163829] hover:bg-[#1E4A36] text-white text-xs font-semibold"
-                    >
-                      {savingLink ? 'Enregistrement...' : 'Enregistrer et transmettre au client'}
-                    </button>
-                  </form>
-
-                  {/* Payment status + strict OpenPay verification */}
-                  {(() => {
-                    const meta = getPaymentStatusMeta(
-                      selectedOrder.paymentStatus,
-                      selectedOrder.payment.isSimulation
-                    );
-                    return (
-                      <div className={`p-3.5 rounded-lg border space-y-2 text-xs ${meta.toneClass}`}>
-                        <div className="flex items-center justify-between">
-                          <span className="font-semibold">{meta.label}</span>
-                          {selectedOrder.payment.verifiedByOpenPay && (
-                            <ShieldCheck className="w-4 h-4" />
-                          )}
-                        </div>
-                        {selectedOrder.payment.openpayReference && (
-                          <p className="font-mono">
-                            Réf. OpenPay : {selectedOrder.payment.openpayReference}
-                          </p>
-                        )}
-                        {selectedOrder.payment.lastGatewayMessage && (
-                          <p>{selectedOrder.payment.lastGatewayMessage}</p>
-                        )}
-                        {runtimeMode === 'production' &&
-                          !selectedOrder.payment.isSimulation &&
-                          (selectedOrder.payment.openpayReference || manualLinkForm.reference) && (
-                            <button
-                              type="button"
-                              disabled={verifyingOrder === selectedOrder.orderNumber}
-                              onClick={() =>
-                                handleVerifyOrderWithOpenPay(selectedOrder.orderNumber)
-                              }
-                              className="w-full min-h-[40px] px-3 py-1.5 rounded-md bg-white text-[#1A241E] border border-black/10 font-semibold flex items-center justify-center gap-2"
-                            >
-                              {verifyingOrder === selectedOrder.orderNumber ? (
-                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                              ) : (
-                                <RefreshCw className="w-3.5 h-3.5" />
-                              )}
-                              <span>Vérifier auprès d’OpenPay</span>
-                            </button>
-                          )}
-                      </div>
-                    );
-                  })()}
+                  {renderPaymentManagementBlock(
+                    'order',
+                    selectedOrder.orderNumber,
+                    selectedOrder.paymentStatus,
+                    selectedOrder.payment
+                  )}
 
                   <div className="space-y-1.5 pt-2 border-t border-[#E5DEC9]">
                     <label
@@ -998,8 +1256,8 @@ export function AdminPanel({ runtimeMode, onRestaurantUpdated }: AdminPanelProps
                 </div>
               ) : (
                 <div className="bg-white p-6 rounded-xl border border-[#E5DEC9] text-sm text-[#5A665E]">
-                  Sélectionnez une commande pour consulter les détails, renseigner un lien de
-                  paiement OpenPay manuel ou vérifier son statut auprès d’OpenPay.
+                  Sélectionnez une commande pour associer un lien de paiement, enregistrer une
+                  vérification manuelle ou télécharger le reçu PDF.
                 </div>
               )}
             </div>
@@ -1007,11 +1265,294 @@ export function AdminPanel({ runtimeMode, onRestaurantUpdated }: AdminPanelProps
         </div>
       )}
 
-      {/* TAB 3: RESERVATIONS */}
+      {/* TAB 3: HOTEL BOOKINGS & ROOMS */}
+      {dashboard && activeTab === 'hotel' && (
+        <div className="space-y-6">
+          {/* Hotel Bookings */}
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+            <div className="lg:col-span-5 bg-white rounded-xl border border-[#E5DEC9] divide-y divide-[#E5DEC9]">
+              <div className="p-4 border-b border-[#E5DEC9] flex items-center justify-between">
+                <h2 className="font-display text-xl font-semibold text-[#163829]">
+                  Réservations de chambres
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => void handleToggleHotelModule()}
+                  className="text-xs font-semibold text-[#163829] underline"
+                >
+                  {dashboard.settings.hotelEnabled ? 'Désactiver module' : 'Activer module'}
+                </button>
+              </div>
+              {dashboard.hotelBookings.length === 0 ? (
+                <p className="p-6 text-sm text-[#5A665E]">Aucune réservation hôtel enregistrée.</p>
+              ) : (
+                dashboard.hotelBookings.map((b) => {
+                  const stMeta = getHotelBookingStatusMeta(b.status);
+                  const pMeta = getPaymentStatusMeta(b.paymentStatus, b.payment.isSimulation);
+                  return (
+                    <button
+                      key={b.id}
+                      type="button"
+                      onClick={() => setSelectedHotelBookingNum(b.bookingNumber)}
+                      className={`w-full text-left p-4 hover:bg-[#FAF7F2] transition-colors space-y-1 ${
+                        selectedHotelBookingNum === b.bookingNumber ? 'bg-[#F5F1E8]' : ''
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-mono text-sm font-semibold text-[#163829]">
+                          {b.bookingNumber}
+                        </span>
+                        <span className={`px-2 py-0.5 rounded border text-[11px] ${stMeta.toneClass}`}>
+                          {stMeta.label}
+                        </span>
+                      </div>
+                      <p className="text-xs font-medium text-[#1A241E]">
+                        {b.roomName} · {b.customerName}
+                      </p>
+                      <div className="flex items-center justify-between text-[11px] text-[#5A665E]">
+                        <span className="font-mono">
+                          {b.checkIn} → {b.checkOut}
+                        </span>
+                        <span>{pMeta.label}</span>
+                      </div>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+
+            <div className="lg:col-span-7">
+              {selectedBooking ? (
+                <div className="bg-white p-5 rounded-xl border border-[#E5DEC9] space-y-4">
+                  <div className="flex flex-wrap items-start justify-between gap-2 border-b border-[#E5DEC9] pb-3">
+                    <div>
+                      <p className="font-mono text-base font-bold text-[#163829]">
+                        {selectedBooking.bookingNumber}
+                      </p>
+                      <p className="text-xs text-[#5A665E]">
+                        Reçu <span className="font-mono">{selectedBooking.receiptNumber}</span> · Code{' '}
+                        <span className="font-mono">{selectedBooking.accessCode}</span>
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <span className="font-mono text-base font-bold text-[#163829] tabular-nums">
+                        {formatXaf(selectedBooking.totalXaf)}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void downloadHotelBookingReceiptPdf(selectedBooking, dashboard.settings)
+                        }
+                        className="min-h-[38px] px-3 py-1.5 rounded-lg border border-[#163829] text-[#163829] text-xs font-semibold inline-flex items-center gap-1.5"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>PDF</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="text-xs space-y-1 text-[#404C44]">
+                    <p>
+                      <strong>Chambre :</strong> {selectedBooking.roomName} ({selectedBooking.nights}{' '}
+                      nuit(s), {selectedBooking.guests} pers.)
+                    </p>
+                    <p>
+                      <strong>Dates :</strong>{' '}
+                      <span className="font-mono">
+                        {selectedBooking.checkIn} → {selectedBooking.checkOut}
+                      </span>
+                    </p>
+                    <p>
+                      <strong>Voyageur :</strong> {selectedBooking.customerName} (
+                      <span className="font-mono">{selectedBooking.customerPhone}</span>)
+                    </p>
+                  </div>
+
+                  {/* Status actions */}
+                  <div className="p-3.5 rounded-xl bg-[#FAF7F2] border border-[#E5DEC9] space-y-2.5">
+                    <p className="text-xs font-semibold text-[#163829]">Statut du séjour</p>
+                    <div className="flex flex-wrap gap-2">
+                      {(
+                        [
+                          ['confirmed', 'Confirmer'],
+                          ['pending', 'En attente'],
+                          ['refused', 'Refuser'],
+                          ['cancelled', 'Annuler'],
+                        ] as [HotelBookingStatus, string][]
+                      ).map(([st, lbl]) => (
+                        <button
+                          key={st}
+                          type="button"
+                          onClick={() =>
+                            void handleUpdateHotelBookingStatus(selectedBooking.bookingNumber, st)
+                          }
+                          className={`min-h-[38px] px-3 py-1.5 rounded-lg border text-xs font-semibold ${
+                            selectedBooking.status === st
+                              ? 'bg-[#163829] text-white border-[#163829]'
+                              : 'bg-white text-[#1A241E] border-[#D7D0C0]'
+                          }`}
+                        >
+                          {lbl}
+                        </button>
+                      ))}
+                    </div>
+                    <input
+                      type="text"
+                      placeholder="Note de réception affichée au client..."
+                      value={
+                        hotelNotes[selectedBooking.bookingNumber] ??
+                        selectedBooking.adminNote ??
+                        ''
+                      }
+                      onChange={(e) =>
+                        setHotelNotes({
+                          ...hotelNotes,
+                          [selectedBooking.bookingNumber]: e.target.value,
+                        })
+                      }
+                      className="w-full min-h-[38px] px-3 py-1.5 rounded-lg border border-[#D7D0C0] bg-white text-xs"
+                    />
+                  </div>
+
+                  {renderPaymentManagementBlock(
+                    'hotel_booking',
+                    selectedBooking.bookingNumber,
+                    selectedBooking.paymentStatus,
+                    selectedBooking.payment
+                  )}
+                </div>
+              ) : (
+                <div className="bg-white p-6 rounded-xl border border-[#E5DEC9] text-sm text-[#5A665E]">
+                  Sélectionnez une réservation hôtel pour gérer son statut, associer un lien de
+                  paiement ou vérifier manuellement le règlement.
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Hotel Rooms Management */}
+          <div className="bg-white p-5 rounded-xl border border-[#E5DEC9] space-y-5">
+            <h2 className="font-display text-2xl font-semibold text-[#163829]">
+              Chambres configurées ({dashboard.rooms.length})
+            </h2>
+
+            <form
+              onSubmit={handleCreateRoom}
+              className="p-4 rounded-xl bg-[#FAF7F2] border border-[#E5DEC9] space-y-3"
+            >
+              <p className="text-xs font-semibold text-[#163829]">Ajouter une chambre</p>
+              <div className="grid grid-cols-1 sm:grid-cols-4 gap-2.5">
+                <input
+                  type="text"
+                  required
+                  placeholder="Nom de la chambre"
+                  value={newRoom.name}
+                  onChange={(e) => setNewRoom({ ...newRoom, name: e.target.value })}
+                  className="sm:col-span-2 min-h-[42px] px-3 py-1.5 rounded-lg border border-[#D7D0C0] bg-white text-xs"
+                />
+                <input
+                  type="number"
+                  required
+                  min={1000}
+                  step={500}
+                  placeholder="Tarif/nuit FCFA"
+                  value={newRoom.pricePerNightXaf}
+                  onChange={(e) => setNewRoom({ ...newRoom, pricePerNightXaf: e.target.value })}
+                  className="min-h-[42px] px-3 py-1.5 rounded-lg border border-[#D7D0C0] bg-white text-xs font-mono"
+                />
+                <div className="grid grid-cols-2 gap-2">
+                  <input
+                    type="number"
+                    min={1}
+                    max={10}
+                    title="Personnes max"
+                    value={newRoom.maxGuests}
+                    onChange={(e) => setNewRoom({ ...newRoom, maxGuests: e.target.value })}
+                    className="min-h-[42px] px-2.5 py-1.5 rounded-lg border border-[#D7D0C0] bg-white text-xs font-mono"
+                  />
+                  <input
+                    type="number"
+                    min={1}
+                    max={50}
+                    title="Unités disponibles"
+                    value={newRoom.totalUnits}
+                    onChange={(e) => setNewRoom({ ...newRoom, totalUnits: e.target.value })}
+                    className="min-h-[42px] px-2.5 py-1.5 rounded-lg border border-[#D7D0C0] bg-white text-xs font-mono"
+                  />
+                </div>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <input
+                  type="text"
+                  required
+                  placeholder="Description"
+                  value={newRoom.description}
+                  onChange={(e) => setNewRoom({ ...newRoom, description: e.target.value })}
+                  className="min-h-[42px] px-3 py-1.5 rounded-lg border border-[#D7D0C0] bg-white text-xs"
+                />
+                <input
+                  type="text"
+                  placeholder="Équipements séparés par des virgules"
+                  value={newRoom.amenities}
+                  onChange={(e) => setNewRoom({ ...newRoom, amenities: e.target.value })}
+                  className="min-h-[42px] px-3 py-1.5 rounded-lg border border-[#D7D0C0] bg-white text-xs"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={creatingRoom}
+                className="min-h-[42px] px-4 py-1.5 rounded-lg bg-[#163829] text-white text-xs font-semibold"
+              >
+                {creatingRoom ? 'Ajout...' : 'Ajouter la chambre'}
+              </button>
+            </form>
+
+            <div className="divide-y divide-[#E5DEC9]">
+              {dashboard.rooms.map((room) => (
+                <div
+                  key={room.id}
+                  className="py-3.5 flex flex-wrap items-center justify-between gap-3"
+                >
+                  <div>
+                    <p className="font-semibold text-sm text-[#1A241E]">{room.name}</p>
+                    <p className="text-xs text-[#5A665E]">
+                      <span className="font-mono">{formatXaf(room.pricePerNightXaf)}</span> / nuit ·
+                      Max {room.maxGuests} pers. · {room.totalUnits} unité(s)
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void handleToggleRoomAvailability(room)}
+                      className={`min-h-[38px] px-3 py-1 rounded-lg border text-xs font-semibold ${
+                        room.available
+                          ? 'bg-[#E2EFE8] text-[#163829] border-[#B4D4C3]'
+                          : 'bg-[#F9E6E4] text-[#8C2B25] border-[#E7C0BC]'
+                      }`}
+                    >
+                      {room.available ? 'Ouverte' : 'Fermée'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleDeleteRoom(room)}
+                      className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-lg border border-[#E5DEC9] text-[#8C2B25] hover:bg-[#F9E6E4]"
+                      aria-label={`Supprimer ${room.name}`}
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* TAB 4: TABLE RESERVATIONS */}
       {dashboard && activeTab === 'reservations' && (
         <div className="bg-white rounded-xl border border-[#E5DEC9] divide-y divide-[#E5DEC9]">
           {dashboard.reservations.length === 0 ? (
-            <p className="p-6 text-sm text-[#5A665E]">Aucune demande de réservation enregistrée.</p>
+            <p className="p-6 text-sm text-[#5A665E]">Aucune demande de réservation de table.</p>
           ) : (
             dashboard.reservations.map((resItem) => {
               const meta = getReservationStatusMeta(resItem.status);
@@ -1034,9 +1575,6 @@ export function AdminPanel({ runtimeMode, onRestaurantUpdated }: AdminPanelProps
                         {resItem.date} à {resItem.time} · {resItem.partySize} personne(s) · Code :{' '}
                         <span className="font-mono">{resItem.accessCode}</span>
                       </p>
-                      {resItem.notes && (
-                        <p className="text-xs text-[#404C44] mt-1">Note client : {resItem.notes}</p>
-                      )}
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2">
@@ -1064,17 +1602,15 @@ export function AdminPanel({ runtimeMode, onRestaurantUpdated }: AdminPanelProps
                     </div>
                   </div>
 
-                  <div className="flex flex-col sm:flex-row gap-2">
-                    <input
-                      type="text"
-                      placeholder="Note de réponse affichée au client (ex: Table 4 réservée)"
-                      value={resNotes[resItem.reservationNumber] ?? resItem.adminNote ?? ''}
-                      onChange={(e) =>
-                        setResNotes({ ...resNotes, [resItem.reservationNumber]: e.target.value })
-                      }
-                      className="flex-1 min-h-[40px] px-3 py-1.5 rounded-lg border border-[#D7D0C0] bg-[#FAF7F2] text-xs"
-                    />
-                  </div>
+                  <input
+                    type="text"
+                    placeholder="Note de réponse affichée au client (ex: Table 4 réservée)"
+                    value={resNotes[resItem.reservationNumber] ?? resItem.adminNote ?? ''}
+                    onChange={(e) =>
+                      setResNotes({ ...resNotes, [resItem.reservationNumber]: e.target.value })
+                    }
+                    className="w-full min-h-[40px] px-3 py-1.5 rounded-lg border border-[#D7D0C0] bg-[#FAF7F2] text-xs"
+                  />
                 </div>
               );
             })
@@ -1082,10 +1618,9 @@ export function AdminPanel({ runtimeMode, onRestaurantUpdated }: AdminPanelProps
         </div>
       )}
 
-      {/* TAB 4: MENU & CATEGORIES */}
+      {/* TAB 5: MENU & CATEGORIES */}
       {dashboard && activeTab === 'menu' && (
         <div className="space-y-6">
-          {/* Editable Categories */}
           <div className="bg-white p-5 rounded-xl border border-[#E5DEC9] space-y-4">
             <h2 className="font-display text-xl font-semibold text-[#163829]">
               Catégories du menu (modifiables)
@@ -1166,7 +1701,6 @@ export function AdminPanel({ runtimeMode, onRestaurantUpdated }: AdminPanelProps
             </form>
           </div>
 
-          {/* Add Dish */}
           <form
             onSubmit={handleCreateDish}
             className="bg-white p-5 rounded-xl border border-[#E5DEC9] space-y-4"
@@ -1235,7 +1769,6 @@ export function AdminPanel({ runtimeMode, onRestaurantUpdated }: AdminPanelProps
             </div>
           </form>
 
-          {/* Dish list */}
           <div className="bg-white rounded-xl border border-[#E5DEC9] divide-y divide-[#E5DEC9]">
             {dashboard.dishes.map((dish) => {
               const isDayDish = dashboard.settings.dishOfTheDayId === dish.id;
@@ -1392,86 +1925,199 @@ export function AdminPanel({ runtimeMode, onRestaurantUpdated }: AdminPanelProps
         </div>
       )}
 
-      {/* TAB 5: SETTINGS */}
+      {/* TAB 6: PAYMENT METHODS & GENERAL SETTINGS */}
       {dashboard && activeTab === 'settings' && settingsForm && (
         <form
           onSubmit={handleSaveSettings}
-          className="bg-white p-6 rounded-xl border border-[#E5DEC9] space-y-5 max-w-3xl"
+          className="space-y-6 max-w-4xl"
         >
-          <h2 className="font-display text-2xl font-semibold text-[#163829]">
-            Paramètres du restaurant
-          </h2>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <div className="bg-white p-6 rounded-xl border border-[#E5DEC9] space-y-4">
             <div>
-              <label className="block text-xs font-medium mb-1.5">
-                Frais de livraison à Brazzaville (FCFA)
-              </label>
-              <input
-                type="number"
-                min={0}
-                step={100}
-                value={settingsForm.deliveryFeeXaf}
-                onChange={(e) =>
-                  setSettingsForm({ ...settingsForm, deliveryFeeXaf: e.target.value })
-                }
-                className="w-full min-h-[44px] px-3.5 py-2 rounded-lg border border-[#D7D0C0] bg-[#FAF7F2] text-sm font-mono"
-              />
+              <h2 className="font-display text-2xl font-semibold text-[#163829]">
+                Moyens de paiement configurables (par lien uniquement)
+              </h2>
+              <p className="text-xs text-[#5A665E] mt-1">
+                Activez MTN Mobile Money ou Airtel Money uniquement lorsque vous disposez de liens
+                de paiement valides à transmettre aux clients. Ne renseignez jamais de lien inventé.
+              </p>
             </div>
 
-            <div>
-              <label className="block text-xs font-medium mb-1.5">
-                Numéro WhatsApp (démonstration)
-              </label>
-              <input
-                type="text"
-                value={settingsForm.whatsappDemoNumber}
-                onChange={(e) =>
-                  setSettingsForm({ ...settingsForm, whatsappDemoNumber: e.target.value })
-                }
-                className="w-full min-h-[44px] px-3.5 py-2 rounded-lg border border-[#D7D0C0] bg-[#FAF7F2] text-sm font-mono"
-              />
-            </div>
-          </div>
+            <div className="space-y-3">
+              {settingsForm.paymentMethods.map((method, idx) => (
+                <div
+                  key={method.id}
+                  className="p-4 rounded-xl bg-[#FAF7F2] border border-[#E5DEC9] space-y-2.5"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label className="inline-flex items-center gap-2 text-sm font-semibold text-[#163829] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={method.enabled}
+                        onChange={(e) => {
+                          const next = [...settingsForm.paymentMethods];
+                          next[idx] = { ...next[idx], enabled: e.target.checked };
+                          setSettingsForm({ ...settingsForm, paymentMethods: next });
+                        }}
+                        className="w-4 h-4 accent-[#163829]"
+                      />
+                      <span>{method.label}</span>
+                    </label>
+                    <span className="font-mono text-[11px] text-[#5A665E]">
+                      {method.providerCode}
+                    </span>
+                  </div>
 
-          <div>
-            <label className="block text-xs font-medium mb-1.5">Adresse fictive affichée</label>
-            <input
-              type="text"
-              value={settingsForm.address}
-              onChange={(e) => setSettingsForm({ ...settingsForm, address: e.target.value })}
-              className="w-full min-h-[44px] px-3.5 py-2 rounded-lg border border-[#D7D0C0] bg-[#FAF7F2] text-sm"
-            />
-          </div>
-
-          <div>
-            <label className="block text-xs font-medium mb-1.5">Horaires d’ouverture</label>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-              {settingsForm.openingHours.map((item, idx) => (
-                <div key={item.day} className="flex items-center gap-2">
-                  <span className="w-24 text-xs font-medium text-[#5A665E]">{item.day}</span>
-                  <input
-                    type="text"
-                    value={item.hours}
-                    onChange={(e) => {
-                      const next = [...settingsForm.openingHours];
-                      next[idx] = { ...next[idx], hours: e.target.value };
-                      setSettingsForm({ ...settingsForm, openingHours: next });
-                    }}
-                    className="flex-1 min-h-[40px] px-3 py-1.5 rounded-lg border border-[#D7D0C0] bg-[#FAF7F2] text-xs font-mono"
-                  />
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <div>
+                      <label className="block text-[11px] text-[#5A665E] mb-1">
+                        Lien HTTPS par défaut (optionnel — laisser vide si généré par dossier)
+                      </label>
+                      <input
+                        type="url"
+                        placeholder="https://..."
+                        value={method.defaultPaymentLinkUrl || ''}
+                        onChange={(e) => {
+                          const next = [...settingsForm.paymentMethods];
+                          next[idx] = {
+                            ...next[idx],
+                            defaultPaymentLinkUrl: e.target.value || null,
+                          };
+                          setSettingsForm({ ...settingsForm, paymentMethods: next });
+                        }}
+                        className="w-full min-h-[38px] px-3 py-1 rounded-lg border border-[#D7D0C0] bg-white text-xs font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-[#5A665E] mb-1">
+                        Instructions affichées au client
+                      </label>
+                      <input
+                        type="text"
+                        value={method.instructions}
+                        onChange={(e) => {
+                          const next = [...settingsForm.paymentMethods];
+                          next[idx] = { ...next[idx], instructions: e.target.value };
+                          setSettingsForm({ ...settingsForm, paymentMethods: next });
+                        }}
+                        className="w-full min-h-[38px] px-3 py-1 rounded-lg border border-[#D7D0C0] bg-white text-xs"
+                      />
+                    </div>
+                  </div>
                 </div>
               ))}
             </div>
           </div>
 
-          <button
-            type="submit"
-            disabled={savingSettings}
-            className="min-h-[48px] px-6 py-2.5 rounded-lg bg-[#163829] hover:bg-[#1E4A36] text-[#FAF7F2] text-sm font-semibold"
-          >
-            {savingSettings ? 'Enregistrement...' : 'Enregistrer les paramètres'}
-          </button>
+          <div className="bg-white p-6 rounded-xl border border-[#E5DEC9] space-y-5">
+            <h2 className="font-display text-2xl font-semibold text-[#163829]">
+              Paramètres restaurant & hôtel
+            </h2>
+
+            <div className="p-3.5 rounded-xl bg-[#FAF7F2] border border-[#E5DEC9] flex flex-wrap items-center justify-between gap-3">
+              <label className="inline-flex items-center gap-2 text-sm font-semibold text-[#163829] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={settingsForm.hotelEnabled}
+                  onChange={(e) =>
+                    setSettingsForm({ ...settingsForm, hotelEnabled: e.target.checked })
+                  }
+                  className="w-4 h-4 accent-[#163829]"
+                />
+                <span>Activer le module Hôtel (chambres & séjours)</span>
+              </label>
+              <div className="flex items-center gap-2 text-xs">
+                <span>Arrivée :</span>
+                <input
+                  type="text"
+                  value={settingsForm.hotelCheckInTime}
+                  onChange={(e) =>
+                    setSettingsForm({ ...settingsForm, hotelCheckInTime: e.target.value })
+                  }
+                  className="w-20 px-2 py-1 rounded border border-[#D7D0C0] bg-white font-mono"
+                />
+                <span>Départ :</span>
+                <input
+                  type="text"
+                  value={settingsForm.hotelCheckOutTime}
+                  onChange={(e) =>
+                    setSettingsForm({ ...settingsForm, hotelCheckOutTime: e.target.value })
+                  }
+                  className="w-20 px-2 py-1 rounded border border-[#D7D0C0] bg-white font-mono"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label className="block text-xs font-medium mb-1.5">
+                  Frais de livraison à Brazzaville (FCFA)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  step={100}
+                  value={settingsForm.deliveryFeeXaf}
+                  onChange={(e) =>
+                    setSettingsForm({ ...settingsForm, deliveryFeeXaf: e.target.value })
+                  }
+                  className="w-full min-h-[44px] px-3.5 py-2 rounded-lg border border-[#D7D0C0] bg-[#FAF7F2] text-sm font-mono"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium mb-1.5">
+                  Numéro WhatsApp (démonstration)
+                </label>
+                <input
+                  type="text"
+                  value={settingsForm.whatsappDemoNumber}
+                  onChange={(e) =>
+                    setSettingsForm({ ...settingsForm, whatsappDemoNumber: e.target.value })
+                  }
+                  className="w-full min-h-[44px] px-3.5 py-2 rounded-lg border border-[#D7D0C0] bg-[#FAF7F2] text-sm font-mono"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium mb-1.5">Adresse affichée</label>
+              <input
+                type="text"
+                value={settingsForm.address}
+                onChange={(e) => setSettingsForm({ ...settingsForm, address: e.target.value })}
+                className="w-full min-h-[44px] px-3.5 py-2 rounded-lg border border-[#D7D0C0] bg-[#FAF7F2] text-sm"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium mb-1.5">Horaires d’ouverture</label>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                {settingsForm.openingHours.map((item, idx) => (
+                  <div key={item.day} className="flex items-center gap-2">
+                    <span className="w-24 text-xs font-medium text-[#5A665E]">{item.day}</span>
+                    <input
+                      type="text"
+                      value={item.hours}
+                      onChange={(e) => {
+                        const next = [...settingsForm.openingHours];
+                        next[idx] = { ...next[idx], hours: e.target.value };
+                        setSettingsForm({ ...settingsForm, openingHours: next });
+                      }}
+                      className="flex-1 min-h-[40px] px-3 py-1.5 rounded-lg border border-[#D7D0C0] bg-[#FAF7F2] text-xs font-mono"
+                    />
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <button
+              type="submit"
+              disabled={savingSettings}
+              className="min-h-[48px] px-6 py-2.5 rounded-lg bg-[#163829] hover:bg-[#1E4A36] text-[#FAF7F2] text-sm font-semibold"
+            >
+              {savingSettings ? 'Enregistrement...' : 'Enregistrer les paramètres'}
+            </button>
+          </div>
         </form>
       )}
     </section>
